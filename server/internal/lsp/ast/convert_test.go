@@ -16,37 +16,62 @@ func aWithPos(startRow uint, startCol uint, endRow uint, endCol uint) ASTNodeBas
 func TestConvertToAST_module(t *testing.T) {
 	source := `module foo;`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	expectedAst := File{
+		ASTNodeBase: NewBaseNodeBuilder().WithStartEnd(0, 0, 0, 11).Build(),
+		Name:        "file.c3",
 		Modules: []Module{
 			{
-				Name: "foo",
-				ASTNodeBase: ASTNodeBase{
-					Attributes: nil,
-					StartPos:   Position{0, 0},
-					EndPos:     Position{0, 11},
-				},
+				Name:        "foo",
+				ASTNodeBase: NewBaseNodeBuilder().WithStartEnd(0, 0, 0, 11).Build(),
 			},
-		},
-		ASTNodeBase: ASTNodeBase{
-			Attributes: nil,
-			StartPos:   Position{0, 0},
-			EndPos:     Position{0, 11},
 		},
 	}
 
 	assert.Equal(t, expectedAst, ast)
 }
 
+func TestConvertToAST_module_implicit(t *testing.T) {
+	source := `
+	int variable = 0;
+	module foo;`
+
+	ast := ConvertToAST(GetCST(source), source, "path/file/xxx.c3")
+
+	expected := Module{
+		Name:        "path_file_xxx",
+		ASTNodeBase: NewBaseNodeBuilder().WithStartEnd(1, 1, 2, 1).Build(),
+		Declarations: []Declaration{
+			VariableDecl{
+				ASTNodeBase: NewBaseNodeBuilder().WithStartEnd(1, 1, 1, 18).Build(),
+				Names: []Identifier{
+					NewIdentifierBuilder().WithName("variable").WithStartEnd(1, 5, 1, 13).Build(),
+				},
+				Type: NewTypeInfoBuilder().IsBuiltin().
+					WithName("int").
+					WithNameStartEnd(1, 1, 1, 4).
+					WithStartEnd(1, 1, 1, 4).Build(),
+			},
+		},
+	}
+	assert.Equal(t, expected, ast.Modules[0])
+
+	expected = Module{
+		Name:        "foo",
+		ASTNodeBase: NewBaseNodeBuilder().WithStartEnd(2, 1, 2, 12).Build(),
+	}
+	assert.Equal(t, expected, ast.Modules[1])
+}
+
 func TestConvertToAST_module_with_generics(t *testing.T) {
 	source := `module foo(<Type>);`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	expectedAst := File{
 		Modules: []Module{
-			Module{
+			{
 				Name:              "foo",
 				GenericParameters: []string{"Type"},
 				ASTNodeBase: ASTNodeBase{
@@ -61,6 +86,7 @@ func TestConvertToAST_module_with_generics(t *testing.T) {
 			StartPos:   Position{0, 0},
 			EndPos:     Position{0, 19},
 		},
+		Name: "file.c3",
 	}
 
 	assert.Equal(t, expectedAst, ast)
@@ -69,11 +95,11 @@ func TestConvertToAST_module_with_generics(t *testing.T) {
 func TestConvertToAST_module_with_attributes(t *testing.T) {
 	source := `module foo @private;`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	expectedAst := File{
 		Modules: []Module{
-			Module{
+			{
 				Name:              "foo",
 				GenericParameters: nil,
 				ASTNodeBase: ASTNodeBase{
@@ -88,6 +114,7 @@ func TestConvertToAST_module_with_attributes(t *testing.T) {
 			StartPos:   Position{0, 0},
 			EndPos:     Position{0, 20},
 		},
+		Name: "file.c3",
 	}
 
 	assert.Equal(t, expectedAst, ast)
@@ -98,7 +125,7 @@ func TestConvertToAST_module_with_imports(t *testing.T) {
 	import foo;
 	import foo2;`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	assert.Equal(t, []string{"foo", "foo2"}, ast.Modules[0].Imports)
 }
@@ -108,7 +135,7 @@ func TestConvertToAST_global_variables(t *testing.T) {
 	int hello = 3;
 	int dog, cat, elephant;`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	expectedHello := VariableDecl{
 		ASTNodeBase: NewBaseNodeBuilder().
@@ -162,7 +189,7 @@ func TestConvertToAST_enum_decl(t *testing.T) {
 	enum Colors { RED, BLUE, GREEN }
 	enum TypedColors:int { RED, BLUE, GREEN } // Typed enums`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	// Test basic enum declaration
 	row := uint(1)
@@ -254,7 +281,7 @@ func TestConvertToAST_enum_decl_with_associated_params(t *testing.T) {
 		RUNNING = {"running", true, 'e'},
 	}`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	// Test enum with associated parameters declaration
 	row := uint(1)
@@ -350,7 +377,7 @@ func TestConvertToAST_struct_decl(t *testing.T) {
 		raylib::Camera camera;
 	}`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	expected := StructDecl{
 		ASTNodeBase: aWithPos(1, 1, 5, 2),
@@ -417,7 +444,7 @@ func TestConvertToAST_struct_decl_with_interface(t *testing.T) {
 		raylib::Camera camera;
 	}`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
 	expected := []string{"MyInterface", "MySecondInterface"}
 
@@ -438,7 +465,7 @@ func TestConvertToAST_struct_decl_with_anonymous_bitstructs(t *testing.T) {
 		Register16 pc;
 	}`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 	structDecl := ast.Modules[0].Declarations[1].(StructDecl)
 
 	assert.Equal(t, 5, len(structDecl.Members))
@@ -563,7 +590,7 @@ func TestConvertToAST_struct_decl_with_inline_substructs(t *testing.T) {
 		String title;
 	}`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 	structDecl := ast.Modules[0].Declarations[1].(StructDecl)
 
 	assert.Equal(t, true, structDecl.Members[0].IsInlined)
@@ -576,7 +603,7 @@ func TestConvertToAST_union_decl(t *testing.T) {
 		char key;
 	}`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 	unionDecl := ast.Modules[0].Declarations[0].(StructDecl)
 
 	assert.Equal(t, StructTypeUnion, int(unionDecl.StructType))
@@ -591,7 +618,7 @@ func TestConvertToAST_bitstruct_decl(t *testing.T) {
 		bool c : 7;
 	}`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 	bitstructDecl := ast.Modules[0].Declarations[0].(StructDecl)
 
 	assert.Equal(t, StructTypeBitStruct, int(bitstructDecl.StructType))
@@ -637,7 +664,7 @@ func TestConvertToAST_fault_decl(t *testing.T) {
 	  PARSE_ERROR
 	};`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 	faultDecl := ast.Modules[0].Declarations[0].(FaultDecl)
 
 	assert.Equal(
@@ -685,7 +712,7 @@ func TestConvertToAST_const_decl(t *testing.T) {
 	source := `module x;
 	const int A_VALUE = 12;`
 
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 	constDecl := ast.Modules[0].Declarations[0].(ConstDecl)
 
 	assert.Equal(
@@ -722,7 +749,7 @@ func TestConvertToAST_def_decl(t *testing.T) {
 	def MyFunction = fn void (Allocator*, JSONRPCRequest*, JSONRPCResponse*); // TODO
 	def MyMap = HashMap(<String, Feature>);
 	def Camera = raylib::Camera;`
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 	row := uint(0)
 
 	assert.Equal(t,
@@ -789,29 +816,29 @@ func TestConvertToAST_function_declaration(t *testing.T) {
 	fn void test() {
 		return 1;
 	}`
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
-	fnDecl := ast.Modules[0].Declarations[0].(FunctionDecl)
+	fnDecl := ast.Modules[0].Functions[0].(FunctionDecl)
 	assert.Equal(t, Position{1, 1}, fnDecl.ASTNodeBase.StartPos)
 	assert.Equal(t, Position{3, 2}, fnDecl.ASTNodeBase.EndPos)
 
-	assert.Equal(t, "test", fnDecl.Name.Name, "Function name")
-	assert.Equal(t, Position{1, 9}, fnDecl.Name.ASTNodeBase.StartPos)
-	assert.Equal(t, Position{1, 13}, fnDecl.Name.ASTNodeBase.EndPos)
+	assert.Equal(t, "test", fnDecl.Signature.Name.Name, "Function name")
+	assert.Equal(t, Position{1, 9}, fnDecl.Signature.Name.ASTNodeBase.StartPos)
+	assert.Equal(t, Position{1, 13}, fnDecl.Signature.Name.ASTNodeBase.EndPos)
 
-	assert.Equal(t, "void", fnDecl.ReturnType.Identifier.Name, "Return type")
-	assert.Equal(t, Position{1, 4}, fnDecl.ReturnType.ASTNodeBase.StartPos)
-	assert.Equal(t, Position{1, 8}, fnDecl.ReturnType.ASTNodeBase.EndPos)
+	assert.Equal(t, "void", fnDecl.Signature.ReturnType.Identifier.Name, "Return type")
+	assert.Equal(t, Position{1, 4}, fnDecl.Signature.ReturnType.ASTNodeBase.StartPos)
+	assert.Equal(t, Position{1, 8}, fnDecl.Signature.ReturnType.ASTNodeBase.EndPos)
 }
 
 func TestConvertToAST_function_declaration_one_line(t *testing.T) {
 	source := `module foo;
 	fn void init_window(int width, int height, char* title) @extern("InitWindow");`
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
-	fnDecl := ast.Modules[0].Declarations[0].(FunctionDecl)
+	fnDecl := ast.Modules[0].Functions[0].(FunctionDecl)
 
-	assert.Equal(t, "init_window", fnDecl.Name.Name, "Function name")
+	assert.Equal(t, "init_window", fnDecl.Signature.Name.Name, "Function name")
 	assert.Equal(t, Position{1, 1}, fnDecl.ASTNodeBase.StartPos)
 	assert.Equal(t, Position{1, 79}, fnDecl.ASTNodeBase.EndPos)
 }
@@ -821,12 +848,12 @@ func TestConvertToAST_Function_returning_optional_type_declaration(t *testing.T)
 	fn usz! test() {
 		return 1;
 	}`
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
-	fnDecl := ast.Modules[0].Declarations[0].(FunctionDecl)
+	fnDecl := ast.Modules[0].Functions[0].(FunctionDecl)
 
-	assert.Equal(t, "usz", fnDecl.ReturnType.Identifier.Name, "Return type")
-	assert.Equal(t, true, fnDecl.ReturnType.Optional, "Return type should be optional")
+	assert.Equal(t, "usz", fnDecl.Signature.ReturnType.Identifier.Name, "Return type")
+	assert.Equal(t, true, fnDecl.Signature.ReturnType.Optional, "Return type should be optional")
 }
 
 func TestConvertToAST_function_with_arguments_declaration(t *testing.T) {
@@ -834,11 +861,11 @@ func TestConvertToAST_function_with_arguments_declaration(t *testing.T) {
 	fn void test(int number, char ch, int* pointer) {
 		return 1;
 	}`
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
-	fnDecl := ast.Modules[0].Declarations[0].(FunctionDecl)
+	fnDecl := ast.Modules[0].Functions[0].(FunctionDecl)
 
-	assert.Equal(t, 3, len(fnDecl.Parameters))
+	assert.Equal(t, 3, len(fnDecl.Signature.Parameters))
 	assert.Equal(t,
 		FunctionParameter{
 			Name: NewIdentifierBuilder().WithName("number").WithStartEnd(1, 18, 1, 24).Build(),
@@ -850,7 +877,7 @@ func TestConvertToAST_function_with_arguments_declaration(t *testing.T) {
 			ASTNodeBase: NewBaseNodeBuilder().
 				WithStartEnd(1, 14, 1, 24).Build(),
 		},
-		fnDecl.Parameters[0],
+		fnDecl.Signature.Parameters[0],
 	)
 	assert.Equal(t,
 		FunctionParameter{
@@ -863,7 +890,7 @@ func TestConvertToAST_function_with_arguments_declaration(t *testing.T) {
 			ASTNodeBase: NewBaseNodeBuilder().
 				WithStartEnd(1, 26, 1, 33).Build(),
 		},
-		fnDecl.Parameters[1],
+		fnDecl.Signature.Parameters[1],
 	)
 	assert.Equal(t,
 		FunctionParameter{
@@ -877,7 +904,7 @@ func TestConvertToAST_function_with_arguments_declaration(t *testing.T) {
 			ASTNodeBase: NewBaseNodeBuilder().
 				WithStartEnd(1, 35, 1, 47).Build(),
 		},
-		fnDecl.Parameters[2],
+		fnDecl.Signature.Parameters[2],
 	)
 }
 
@@ -886,23 +913,24 @@ func TestConvertToAST_method_declaration(t *testing.T) {
 	fn Object* UserStruct.method(self, int* pointer) {
 		return 1;
 	}`
-	ast := ConvertToAST(GetCST(source), source)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
 
-	methodDecl := ast.Modules[0].Declarations[0].(MethodDeclaration)
+	methodDecl := ast.Modules[0].Functions[0].(FunctionDecl)
 
 	assert.Equal(t, Position{1, 1}, methodDecl.ASTNodeBase.StartPos)
 	assert.Equal(t, Position{3, 2}, methodDecl.ASTNodeBase.EndPos)
 
-	assert.Equal(t, "method", methodDecl.Name.Name, "Function name")
-	assert.Equal(t, Position{1, 23}, methodDecl.Name.ASTNodeBase.StartPos)
-	assert.Equal(t, Position{1, 29}, methodDecl.Name.ASTNodeBase.EndPos)
+	assert.Equal(t, true, methodDecl.ParentTypeId.IsSome(), "Function is flagged as method")
+	assert.Equal(t, "method", methodDecl.Signature.Name.Name, "Function name")
+	assert.Equal(t, Position{1, 23}, methodDecl.Signature.Name.ASTNodeBase.StartPos)
+	assert.Equal(t, Position{1, 29}, methodDecl.Signature.Name.ASTNodeBase.EndPos)
 
-	assert.Equal(t, "Object", methodDecl.ReturnType.Identifier.Name, "Return type")
-	assert.Equal(t, uint(1), methodDecl.ReturnType.Pointer, "Return type is pointer")
-	assert.Equal(t, Position{1, 4}, methodDecl.ReturnType.ASTNodeBase.StartPos)
-	assert.Equal(t, Position{1, 10}, methodDecl.ReturnType.ASTNodeBase.EndPos)
+	assert.Equal(t, "Object", methodDecl.Signature.ReturnType.Identifier.Name, "Return type")
+	assert.Equal(t, uint(1), methodDecl.Signature.ReturnType.Pointer, "Return type is pointer")
+	assert.Equal(t, Position{1, 4}, methodDecl.Signature.ReturnType.ASTNodeBase.StartPos)
+	assert.Equal(t, Position{1, 10}, methodDecl.Signature.ReturnType.ASTNodeBase.EndPos)
 
-	assert.Equal(t, 2, len(methodDecl.Parameters))
+	assert.Equal(t, 2, len(methodDecl.Signature.Parameters))
 	assert.Equal(t,
 		FunctionParameter{
 			Name: NewIdentifierBuilder().WithName("self").WithStartEnd(1, 30, 1, 34).Build(),
@@ -913,7 +941,7 @@ func TestConvertToAST_method_declaration(t *testing.T) {
 			ASTNodeBase: NewBaseNodeBuilder().
 				WithStartEnd(1, 30, 1, 34).Build(),
 		},
-		methodDecl.Parameters[0],
+		methodDecl.Signature.Parameters[0],
 	)
 	assert.Equal(t,
 		FunctionParameter{
@@ -927,7 +955,7 @@ func TestConvertToAST_method_declaration(t *testing.T) {
 			ASTNodeBase: NewBaseNodeBuilder().
 				WithStartEnd(1, 36, 1, 48).Build(),
 		},
-		methodDecl.Parameters[1],
+		methodDecl.Signature.Parameters[1],
 	)
 }
 
@@ -936,8 +964,8 @@ func TestConvertToAST_method_declaration_mutable(t *testing.T) {
 	fn Object* UserStruct.method(&self, int* pointer) {
 		return 1;
 	}`
-	ast := ConvertToAST(GetCST(source), source)
-	methodDecl := ast.Modules[0].Declarations[0].(MethodDeclaration)
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
+	methodDecl := ast.Modules[0].Functions[0].(FunctionDecl)
 
 	assert.Equal(t,
 		FunctionParameter{
@@ -950,6 +978,46 @@ func TestConvertToAST_method_declaration_mutable(t *testing.T) {
 			ASTNodeBase: NewBaseNodeBuilder().
 				WithStartEnd(1, 30, 1, 35).Build(),
 		},
-		methodDecl.Parameters[0],
+		methodDecl.Signature.Parameters[0],
+	)
+}
+
+func TestConvertToAST_interface_decl(t *testing.T) {
+	source := `module foo;
+	interface MyInterface {
+		fn void method1();
+		fn int method2(char arg);
+	}`
+
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
+	interfaceDecl := ast.Modules[0].Declarations[0].(InterfaceDecl)
+
+	assert.Equal(t, 2, len(interfaceDecl.Methods))
+}
+
+func TestConvertToAST_macro_decl(t *testing.T) {
+	source := `module foo;
+	macro m(x) {
+    	return x + 2;
+	}`
+
+	ast := ConvertToAST(GetCST(source), source, "file.c3")
+	macroDecl := ast.Modules[0].Macros[0].(MacroDecl)
+
+	assert.Equal(t, Position{1, 1}, macroDecl.StartPos)
+	assert.Equal(t, Position{3, 2}, macroDecl.EndPos)
+
+	assert.Equal(t, "m", macroDecl.Signature.Name.Name)
+	assert.Equal(t, Position{1, 7}, macroDecl.Signature.Name.StartPos)
+	assert.Equal(t, Position{1, 8}, macroDecl.Signature.Name.EndPos)
+
+	assert.Equal(t, 1, len(macroDecl.Signature.Parameters))
+	assert.Equal(
+		t,
+		FunctionParameter{
+			ASTNodeBase: NewBaseNodeBuilder().WithStartEnd(1, 9, 1, 10).Build(),
+			Name:        NewIdentifierBuilder().WithName("x").WithStartEnd(1, 9, 1, 10).Build(),
+		},
+		macroDecl.Signature.Parameters[0],
 	)
 }
