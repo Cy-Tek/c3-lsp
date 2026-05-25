@@ -135,18 +135,7 @@ func NewServer(opts ServerOpts, appName string, version string) *Server {
 		)
 	}
 
-	handler.TextDocumentDidOpen = server.TextDocumentDidOpen
-	handler.TextDocumentDidChange = server.TextDocumentDidChange
-	handler.TextDocumentDidClose = server.TextDocumentDidClose
-	handler.TextDocumentDidSave = server.TextDocumentDidSave
-	handler.TextDocumentHover = server.TextDocumentHover
-	handler.TextDocumentDeclaration = server.TextDocumentDeclaration
-	handler.TextDocumentDefinition = server.TextDocumentDefinition
-	handler.TextDocumentCompletion = server.TextDocumentCompletion
-	handler.TextDocumentSignatureHelp = server.TextDocumentSignatureHelp
-	handler.WorkspaceDidChangeWatchedFiles = server.WorkspaceDidChangeWatchedFiles
-	handler.WorkspaceDidDeleteFiles = server.WorkspaceDidDeleteFiles
-	handler.WorkspaceDidRenameFiles = server.WorkspaceDidRenameFiles
+	registerLanguageHandlers(&handler, server)
 
 	handler.CompletionItemResolve = func(context *glsp.Context, params *protocol.CompletionItem) (*protocol.CompletionItem, error) {
 		return params, nil
@@ -158,6 +147,25 @@ func NewServer(opts ServerOpts, appName string, version string) *Server {
 	}
 
 	return server
+}
+
+// registerLanguageHandlers wires the server methods that both dispatch LSP
+// requests and drive GLSP's generated capability advertisement.
+func registerLanguageHandlers(handler *protocol.Handler, server *Server) {
+	handler.TextDocumentDidOpen = server.TextDocumentDidOpen
+	handler.TextDocumentDidChange = server.TextDocumentDidChange
+	handler.TextDocumentDidClose = server.TextDocumentDidClose
+	handler.TextDocumentDidSave = server.TextDocumentDidSave
+	handler.TextDocumentHover = server.TextDocumentHover
+	handler.TextDocumentDeclaration = server.TextDocumentDeclaration
+	handler.TextDocumentDefinition = server.TextDocumentDefinition
+	handler.TextDocumentDocumentSymbol = server.TextDocumentDocumentSymbol
+	handler.TextDocumentCompletion = server.TextDocumentCompletion
+	handler.TextDocumentSignatureHelp = server.TextDocumentSignatureHelp
+	handler.WorkspaceSymbol = server.WorkspaceSymbol
+	handler.WorkspaceDidChangeWatchedFiles = server.WorkspaceDidChangeWatchedFiles
+	handler.WorkspaceDidDeleteFiles = server.WorkspaceDidDeleteFiles
+	handler.WorkspaceDidRenameFiles = server.WorkspaceDidRenameFiles
 }
 
 // Run starts the Language Server in stdio mode.
