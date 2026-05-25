@@ -1,5 +1,6 @@
 .DS_Store
 .idea
+.worktrees/
 *.log
 assets
 tree-sitter-c3
