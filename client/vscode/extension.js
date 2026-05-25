@@ -49,7 +49,7 @@ module.exports = {
     const clientOptions = {
       documentSelector: [{ scheme: 'file', language:'c3'}],
       synchronize: {
-        fileEvents: workspace.createFileSystemWatcher('**/*.c3')
+        fileEvents: workspace.createFileSystemWatcher('**/*.{c3,c3i}')
       }
     }
 

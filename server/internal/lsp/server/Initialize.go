@@ -91,14 +91,20 @@ func (h *Server) indexWorkspace() {
 // for .c3l library directories, and indexes all .c3/.c3i files found
 // in those libraries.
 func (h *Server) indexDependencies(projectDir string) {
-	config, err := fs.ReadC3ProjectConfig(projectDir)
+	projectRoot, found, err := fs.FindC3ProjectRoot(projectDir)
 	if err != nil {
-		h.server.Log.Warningf("Failed to read project.json: %v", err)
+		h.server.Log.Warningf("Failed to find C3 project root: %v", err)
 		return
 	}
 
-	if config == nil {
+	if !found {
 		// No project.json found — nothing to resolve
+		return
+	}
+
+	config, err := fs.ReadC3ProjectConfig(projectRoot)
+	if err != nil {
+		h.server.Log.Warningf("Failed to read project.json: %v", err)
 		return
 	}
 
@@ -109,7 +115,7 @@ func (h *Server) indexDependencies(projectDir string) {
 	h.server.Log.Infof("project.json: found %d dependencies: %v", len(config.Dependencies), config.Dependencies)
 	h.server.Log.Infof("project.json: dependency search paths: %v", config.DependencySearchPaths)
 
-	resolutions := fs.ResolveDependencies(projectDir, config)
+	resolutions := fs.ResolveDependencies(projectRoot, config)
 
 	for _, res := range resolutions {
 		if !res.Found {
