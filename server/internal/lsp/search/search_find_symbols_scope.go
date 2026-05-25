@@ -42,14 +42,21 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 	}
 
 	if params.scopedToModulePath.IsSome() && currentModule != nil {
+		scopedModulePath := params.scopedToModulePath.Get()
+
 		// We must take into account that scopedModule path might be a partial path module
 		for _, importedModule := range currentModule.Imports {
-			if strings.HasSuffix(importedModule, params.scopedToModulePath.Get().GetName()) {
+			if strings.HasSuffix(importedModule, scopedModulePath.GetName()) {
 				currentContextModules = append(currentContextModules, symbols.NewModulePathFromString(importedModule))
 			}
 		}
 
-		currentContextModules = append(currentContextModules, params.scopedToModulePath.Get())
+		currentModulePath := currentModule.GetModuleString()
+		if currentModulePath != "" && scopedModulePath.GetName() != "" && !strings.HasPrefix(scopedModulePath.GetName(), currentModulePath+"::") {
+			currentContextModules = append(currentContextModules, symbols.NewModulePathFromString(currentModulePath+"::"+scopedModulePath.GetName()))
+		}
+
+		currentContextModules = append(currentContextModules, scopedModulePath)
 	}
 
 	// -------------------------------------
