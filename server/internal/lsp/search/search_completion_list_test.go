@@ -2518,6 +2518,82 @@ func TestBuildCompletionList_module_path_excludes_current_scope_symbols(t *testi
 	assert.NotContains(t, labels, "show_window")
 }
 
+func TestBuildCompletionList_suggests_current_submodule_by_relative_name(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module hello_world::sdl3;
+
+		fn void init() {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(
+		`module hello_world;
+
+		fn void main() {
+			sdl|||
+		}`,
+	)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	var submoduleCompletion option.Option[protocol.CompletionItem]
+	for _, item := range completionList {
+		if item.Label == "sdl3" {
+			submoduleCompletion = option.Some(item)
+			break
+		}
+	}
+
+	require.True(t, submoduleCompletion.IsSome(), "expected sdl3 module completion, got: %v", completionList)
+	assert.Equal(t, protocol.CompletionItemKindModule, *submoduleCompletion.Get().Kind)
+	textEdit := submoduleCompletion.Get().TextEdit.(protocol.TextEdit)
+	assert.Equal(t, "sdl3", textEdit.NewText)
+}
+
+func TestBuildCompletionList_resolves_current_submodule_members_without_import(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module hello_world::sdl3;
+
+		fn void init() {}
+		fn void render_present() {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(
+		`module hello_world;
+
+		fn void main() {
+			sdl3::in|||
+		}`,
+	)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "init", "expected current submodule members, got: %v", completionList)
+	assert.Contains(t, labels["init"], protocol.CompletionItemKindFunction)
+}
+
 func TestBuildCompletionList_stdlib_import_with_module_path_from_source_and_cache(t *testing.T) {
 	version := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
 	cacheFile, err := stdlib.GetStdlibCacheFile(version)

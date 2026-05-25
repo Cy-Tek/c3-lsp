@@ -152,6 +152,60 @@ func GetCompletionDetail(s symbols.Indexable) *string {
 	}
 }
 
+// currentModuleAtPosition finds the module declaration that owns position in
+// docId. Completion uses this to decide which fully qualified modules may also
+// be referenced through a relative module path from the current scope.
+func currentModuleAtPosition(docId string, position symbols.Position, state *l.ProjectState) option.Option[*symbols.Module] {
+	for _, module := range state.GetUnitModulesByDoc(docId).Modules() {
+		if module.GetDocumentRange().HasPosition(position) {
+			return option.Some(module)
+		}
+	}
+
+	return option.None[*symbols.Module]()
+}
+
+// moduleCompletionLabel returns the shortest name that should be shown for a
+// visible module when that short name is what matched the user's typed prefix.
+//
+// Existing completions that match their fully qualified name keep that label so
+// module-path completions such as "app::" continue to insert the qualified
+// module path.
+func moduleCompletionLabel(module symbols.Indexable, typedPrefix string, currentModule option.Option[*symbols.Module]) string {
+	fullName := module.GetName()
+	relativeName := relativeModuleName(module, currentModule)
+
+	if typedPrefix != "" && !strings.HasPrefix(fullName, typedPrefix) && strings.HasPrefix(relativeName, typedPrefix) {
+		return relativeName
+	}
+
+	return fullName
+}
+
+// relativeModuleName returns the module path that is directly addressable from
+// currentModule, either as a child of the current module or as the leaf name of
+// an explicitly imported module.
+func relativeModuleName(module symbols.Indexable, currentModule option.Option[*symbols.Module]) string {
+	fullName := module.GetName()
+	if currentModule.IsNone() {
+		return fullName
+	}
+
+	current := currentModule.Get()
+	currentModulePath := current.GetModuleString()
+	if currentModulePath != "" && strings.HasPrefix(fullName, currentModulePath+"::") {
+		return strings.TrimPrefix(fullName, currentModulePath+"::")
+	}
+
+	for _, importedModule := range current.Imports {
+		if importedModule == fullName && strings.Contains(fullName, "::") {
+			return fullName[strings.LastIndex(fullName, "::")+2:]
+		}
+	}
+
+	return fullName
+}
+
 // Search for a type's methods.
 func (s *Search) BuildMethodCompletions(
 	state *l.ProjectState,
@@ -478,9 +532,15 @@ func (s *Search) BuildCompletionList(
 		}
 		// Search symbols loadable in module located in position
 		scopeSymbols := s.findSymbolsInScope(params, state)
+		currentModule := currentModuleAtPosition(doc.URI, ctx.Position, state)
 
 		for _, storedIdentifier := range scopeSymbols {
-			hasPrefix := strings.HasPrefix(storedIdentifier.GetName(), symbolInPosition.Text())
+			completionLabel := storedIdentifier.GetName()
+			if storedIdentifier.GetKind() == protocol.CompletionItemKindModule {
+				completionLabel = moduleCompletionLabel(storedIdentifier, symbolInPosition.Text(), currentModule)
+			}
+
+			hasPrefix := strings.HasPrefix(completionLabel, symbolInPosition.Text())
 			if filterMembers && !hasPrefix {
 				continue
 			}
@@ -495,10 +555,10 @@ func (s *Search) BuildCompletionList(
 				editRange := symbolInPosition.FullTextRange().ToLSP()
 
 				items = append(items, protocol.CompletionItem{
-					Label: storedIdentifier.GetName(),
+					Label: completionLabel,
 					Kind:  cast.ToPtr(storedIdentifier.GetKind()),
 					TextEdit: protocol.TextEdit{
-						NewText: storedIdentifier.GetName(),
+						NewText: completionLabel,
 						Range:   editRange,
 					},
 					Documentation: GetCompletableDocComment(storedIdentifier),
