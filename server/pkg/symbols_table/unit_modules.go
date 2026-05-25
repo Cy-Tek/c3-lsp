@@ -72,6 +72,57 @@ func (ps *UnitModules) RegisterModule(symbol *idx.Module) {
 	ps.modules.Set(symbol.GetModule().GetName(), symbol)
 }
 
+// MergeModule folds symbol declarations from module into an existing module
+// with the same name, or registers module when it is the first declaration.
+//
+// C3 stdlib and dependency modules often span several files. A plain map set
+// would let later files replace earlier declarations; merging preserves the
+// complete module surface for completion and definition lookup.
+func (ps *UnitModules) MergeModule(module *idx.Module) *idx.Module {
+	existingModule := ps.Get(module.GetName())
+	if existingModule == nil {
+		ps.RegisterModule(module)
+		return module
+	}
+
+	existingModule.AddImports(module.Imports)
+	for _, variable := range module.Variables {
+		existingModule.AddVariable(variable)
+	}
+	for _, enum := range module.Enums {
+		existingModule.AddEnum(enum)
+	}
+	for _, constDef := range module.ConstDefs {
+		existingModule.AddConstDef(constDef)
+	}
+	for _, fault := range module.Faults {
+		existingModule.AddFault(fault)
+	}
+	for _, strukt := range module.Structs {
+		existingModule.AddStruct(strukt)
+	}
+	for _, bitstruct := range module.Bitstructs {
+		existingModule.AddBitstruct(bitstruct)
+	}
+	for _, def := range module.Defs {
+		existingModule.AddDef(def)
+	}
+	for _, distinct := range module.Distincts {
+		existingModule.AddDistinct(distinct)
+	}
+	for _, interf := range module.Interfaces {
+		existingModule.AddInterface(interf)
+	}
+	for _, function := range module.ChildrenFunctions {
+		existingModule.AddFunction(function)
+	}
+	for name, generic := range module.GenericParameters {
+		existingModule.GenericParameters[name] = generic
+	}
+
+	return existingModule
+}
+
 func (ps *UnitModules) Get(moduleName string) *idx.Module {
 	mod, ok := ps.modules.Get(moduleName)
 	if ok {

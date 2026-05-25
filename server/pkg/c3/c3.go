@@ -32,10 +32,28 @@ var keywords = map[string]struct{}{
 	"$Typeof": {}, "$vaarg": {},
 }
 
+// attributes is the built-in C3 attribute surface offered by completion when
+// the user starts an @-prefixed token.
+var attributes = map[string]struct{}{
+	"@align": {}, "@benchmark": {}, "@builtin": {}, "@callconv": {},
+	"@cname": {}, "@deprecated": {}, "@dynamic": {}, "@export": {},
+	"@extern": {}, "@finalizer": {}, "@format": {}, "@if": {},
+	"@inline": {}, "@jump": {}, "@local": {}, "@maydiscard": {},
+	"@naked": {}, "@noinit": {}, "@noinline": {}, "@nodiscard": {},
+	"@operator": {}, "@overlap": {}, "@packed": {}, "@private": {},
+	"@pure": {}, "@reflect": {}, "@section": {}, "@test": {},
+	"@used": {}, "@wasm": {},
+}
+
 // Keywords returns the C3 language tokens that should be treated as reserved
 // words by completion and symbol lookup.
 func Keywords() map[string]struct{} {
 	return keywords
+}
+
+// Attributes returns built-in @-prefixed C3 attributes for completion.
+func Attributes() map[string]struct{} {
+	return attributes
 }
 
 // IsLanguageKeyword reports whether symbol is a reserved C3 language token.

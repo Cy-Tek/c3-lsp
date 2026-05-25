@@ -8,8 +8,10 @@ import (
 	"github.com/pkg/errors"
 )
 
+// IsAZ09_ reports whether r may appear inside a C3 identifier-like completion
+// token, including compile-time and attribute prefixes.
 func IsAZ09_(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$'
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '$' || r == '@'
 }
 
 func IsNewLineSequence(r1, r2 rune) bool {

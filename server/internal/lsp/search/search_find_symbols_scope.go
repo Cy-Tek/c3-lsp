@@ -55,11 +55,37 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 	// -------------------------------------
 	// Modules where we can extract symbols
 	// -------------------------------------
-	modulesToLook := s.implicitImportedParsedModules(
-		state,
-		currentContextModules,
-		option.None[string](),
-	)
+	modulesToLook := []*symbols.Module{}
+	moduleOnly := make(map[string]bool)
+	if params.scopedToModulePath.IsSome() {
+		acceptedModules := make(map[string]bool)
+		for _, modulePath := range currentContextModules {
+			acceptedModules[modulePath.GetName()] = true
+		}
+
+		for _, parsedModules := range state.GetAllUnitModules() {
+			for _, module := range parsedModules.Modules() {
+				if acceptedModules[module.GetModuleString()] {
+					modulesToLook = append(modulesToLook, module)
+					continue
+				}
+
+				for _, modulePath := range currentContextModules {
+					if module.GetModule().IsSubModuleOf(modulePath) {
+						modulesToLook = append(modulesToLook, module)
+						moduleOnly[module.GetModuleString()] = true
+						break
+					}
+				}
+			}
+		}
+	} else {
+		modulesToLook = s.implicitImportedParsedModules(
+			state,
+			currentContextModules,
+			option.None[string](),
+		)
+	}
 
 	for _, module := range modulesToLook {
 		// Determine if this module is foreign (not the module the cursor is in).
@@ -72,6 +98,10 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 
 		if isAlreadyPrepended {
 			symbolsCollection = append(symbolsCollection, module)
+		}
+
+		if moduleOnly[module.GetModuleString()] {
+			continue
 		}
 
 		for _, variable := range module.Variables {
@@ -139,7 +169,7 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 
 			// Only inspect function bodies (local variables) for the current module,
 			// not for imported/foreign modules.
-			if !isForeignModule && params.position.IsSome() && function.GetDocumentRange().HasPosition(params.position.Get()) {
+			if params.scopedToModulePath.IsNone() && !isForeignModule && params.position.IsSome() && function.GetDocumentRange().HasPosition(params.position.Get()) {
 				symbolsCollection = append(symbolsCollection, function)
 
 				for _, variable := range function.Variables {
