@@ -241,6 +241,14 @@ func (s *Search) BuildCompletionList(
 			})
 		}
 	}
+	for attribute := range c3.Attributes() {
+		if strings.HasPrefix(attribute, symbolInPosition.Text()) {
+			items = append(items, protocol.CompletionItem{
+				Label: attribute,
+				Kind:  &keywordKind,
+			})
+		}
+	}
 
 	if symbolInPosition.IsSeparator() {
 		// Probably, theres no symbol at cursor!

@@ -27,3 +27,15 @@ func TestKeywords_matchC3Version08Surface(t *testing.T) {
 	assert.NotContains(t, keywords, "$vacount")
 	assert.NotContains(t, keywords, "$vasplat")
 }
+
+// TestAttributes_includeBuiltinCompletionSurface verifies common built-in
+// attributes remain available to @-prefixed completion requests.
+func TestAttributes_includeBuiltinCompletionSurface(t *testing.T) {
+	attributes := Attributes()
+
+	assert.Contains(t, attributes, "@cname")
+	assert.Contains(t, attributes, "@test")
+	assert.Contains(t, attributes, "@benchmark")
+	assert.Contains(t, attributes, "@nodiscard")
+	assert.Contains(t, attributes, "@wasm")
+}

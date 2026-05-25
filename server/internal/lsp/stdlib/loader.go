@@ -64,10 +64,15 @@ func detectVersionFromPath(logger commonlog.Logger, libPath string) string {
 
 // StdlibCache represents the cached stdlib index
 type StdlibCache struct {
-	Version string            `json:"version"`
-	DocId   string            `json:"doc_id"`
-	Modules []*symbols.Module `json:"modules"`
+	// FormatVersion invalidates caches when runtime-only symbol hydration
+	// expectations change without changing the user's C3 language version.
+	FormatVersion int               `json:"format_version"`
+	Version       string            `json:"version"`
+	DocId         string            `json:"doc_id"`
+	Modules       []*symbols.Module `json:"modules"`
 }
+
+const stdlibCacheFormatVersion = 2
 
 // GetStdlibCachePath returns the path where stdlib cache files are stored
 func GetStdlibCachePath() (string, error) {
@@ -132,6 +137,10 @@ func LoadStdlibFromCache(logger commonlog.Logger, version string) (*symbols_tabl
 		logger.Warningf("Stdlib cache version mismatch: expected %s, got %s", version, cache.Version)
 		return nil, fmt.Errorf("cache version mismatch: expected %s, got %s", version, cache.Version)
 	}
+	if cache.FormatVersion != stdlibCacheFormatVersion {
+		logger.Warningf("Stdlib cache format mismatch: expected %d, got %d", stdlibCacheFormatVersion, cache.FormatVersion)
+		return nil, fmt.Errorf("cache format mismatch: expected %d, got %d", stdlibCacheFormatVersion, cache.FormatVersion)
+	}
 
 	logger.Infof("Successfully loaded stdlib cache for version %s (%d modules)", version, len(cache.Modules))
 
@@ -139,6 +148,7 @@ func LoadStdlibFromCache(logger commonlog.Logger, version string) (*symbols_tabl
 	docId := cache.DocId
 	modules := symbols_table.NewParsedModules(&docId)
 	for _, mod := range cache.Modules {
+		rehydrateCachedModule(mod)
 		modules.RegisterModule(mod)
 	}
 
@@ -155,9 +165,10 @@ func SaveStdlibToCache(logger commonlog.Logger, version string, modules *symbols
 	logger.Debugf("Saving stdlib cache to: %s", cacheFile)
 
 	cache := StdlibCache{
-		Version: version,
-		DocId:   modules.DocId(),
-		Modules: modules.Modules(),
+		FormatVersion: stdlibCacheFormatVersion,
+		Version:       version,
+		DocId:         modules.DocId(),
+		Modules:       modules.Modules(),
 	}
 
 	data, err := json.Marshal(cache)
@@ -201,7 +212,7 @@ func BuildStdlibIndex(c3cLibPath string, version string) (*symbols_table.UnitMod
 
 		// Merge modules into parsedModules
 		for _, mod := range modules.Modules() {
-			parsedModules.RegisterModule(mod)
+			parsedModules.MergeModule(mod)
 		}
 
 		// Note: pendingTypes handling might need adjustment based on your needs
@@ -209,6 +220,72 @@ func BuildStdlibIndex(c3cLibPath string, version string) (*symbols_table.UnitMod
 	}
 
 	return &parsedModules, nil
+}
+
+// rehydrateCachedModule restores runtime-only symbol links skipped by JSON.
+//
+// BaseIndexable.Module, child lists, and nested scope lists are intentionally
+// omitted from the cache to avoid serializing recursive interface graphs. After
+// loading, completion and FQN search still need those runtime fields to behave
+// like freshly parsed source symbols.
+func rehydrateCachedModule(module *symbols.Module) {
+	rehydrateBase(&module.BaseIndexable)
+
+	module.Children_ = []symbols.Indexable{}
+	module.ChildrenNames_ = []string{}
+	module.NestedScopes_ = []symbols.Indexable{}
+
+	for _, variable := range module.Variables {
+		rehydrateBase(&variable.BaseIndexable)
+		module.Insert(variable)
+	}
+	for _, enum := range module.Enums {
+		rehydrateBase(&enum.BaseIndexable)
+		module.Insert(enum)
+	}
+	for _, constDef := range module.ConstDefs {
+		rehydrateBase(&constDef.BaseIndexable)
+		module.Insert(constDef)
+	}
+	for _, fault := range module.Faults {
+		rehydrateBase(&fault.BaseIndexable)
+		module.Insert(fault)
+	}
+	for _, strukt := range module.Structs {
+		rehydrateBase(&strukt.BaseIndexable)
+		module.Insert(strukt)
+	}
+	for _, bitstruct := range module.Bitstructs {
+		rehydrateBase(&bitstruct.BaseIndexable)
+		module.Insert(bitstruct)
+	}
+	for _, def := range module.Defs {
+		rehydrateBase(&def.BaseIndexable)
+		module.Insert(def)
+	}
+	for _, distinct := range module.Distincts {
+		rehydrateBase(&distinct.BaseIndexable)
+		module.Insert(distinct)
+	}
+	for _, interf := range module.Interfaces {
+		rehydrateBase(&interf.BaseIndexable)
+		module.Insert(interf)
+	}
+	for _, function := range module.ChildrenFunctions {
+		rehydrateBase(&function.BaseIndexable)
+		for _, variable := range function.Variables {
+			rehydrateBase(&variable.BaseIndexable)
+		}
+		module.InsertNestedScope(function)
+	}
+	for _, generic := range module.GenericParameters {
+		rehydrateBase(&generic.BaseIndexable)
+	}
+}
+
+// rehydrateBase restores the parsed module path from its serialized string.
+func rehydrateBase(base *symbols.BaseIndexable) {
+	base.Module = symbols.NewModulePathFromString(base.ModuleString)
 }
 
 // LoadOrBuildStdlib attempts to load stdlib from cache, or builds it if not found

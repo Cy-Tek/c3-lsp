@@ -2,16 +2,20 @@ package search
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/pherrymason/c3-lsp/internal/lsp/context"
 	protocol_utils "github.com/pherrymason/c3-lsp/internal/lsp/protocol"
+	"github.com/pherrymason/c3-lsp/internal/lsp/stdlib"
 	"github.com/pherrymason/c3-lsp/pkg/cast"
 	"github.com/pherrymason/c3-lsp/pkg/document"
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tliron/commonlog"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
@@ -50,6 +54,21 @@ func CompleteAtCursor(body string) []protocol.CompletionItem {
 			DocURI:   "app.c3",
 		},
 		&state.state)
+}
+
+// completionLabelsByKind groups completion item kinds by label so tests can
+// assert duplicate labels from different scopes without losing kind detail.
+func completionLabelsByKind(completionList []protocol.CompletionItem) map[string][]protocol.CompletionItemKind {
+	labels := make(map[string][]protocol.CompletionItemKind)
+	for _, item := range completionList {
+		if item.Kind == nil {
+			continue
+		}
+
+		labels[item.Label] = append(labels[item.Label], *item.Kind)
+	}
+
+	return labels
 }
 
 func Test_isCompletingAChain(t *testing.T) {
@@ -361,6 +380,29 @@ func TestBuildCompletionList_suggests_C3_keywords(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildCompletionList_suggests_C3_attributes(t *testing.T) {
+	completionList := CompleteAtCursor(`@c|||`)
+
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "@cname")
+	assert.Contains(t, labels["@cname"], protocol.CompletionItemKindKeyword)
+}
+
+func TestBuildCompletionList_suggests_at_named_macros_with_at_prefix(t *testing.T) {
+	completionList := CompleteAtCursor(`
+macro @test() {}
+
+fn void main() {
+	@t|||
+}`)
+
+	labels := completionLabelsByKind(filterOutKeywordSuggestions(completionList))
+
+	assert.Contains(t, labels, "@test")
+	assert.Contains(t, labels["@test"], protocol.CompletionItemKindFunction)
 }
 
 func TestBuildCompletionList(t *testing.T) {
@@ -2429,6 +2471,107 @@ func TestBuildCompletionList_cross_module_functions_with_module_path(t *testing.
 	assert.True(t, foundMin, "Expected 'min' in completion list, got: %v", completionList)
 	assert.True(t, foundMax, "Expected 'max' in completion list, got: %v", completionList)
 	assert.True(t, foundType, "Expected 'Type' in completion list, got: %v", completionList)
+}
+
+func TestBuildCompletionList_module_path_excludes_current_scope_symbols(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module hello_world::sdl3;
+
+		fn void args() {}
+		fn void render_present() {}
+		fn void init() {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(
+		`module hello_world;
+		import hello_world::sdl3;
+
+		int args;
+		int window;
+
+		fn void show_window() {}
+
+		fn void main(String[] args) {
+			int local_args;
+			sdl3::ar|||
+		}`,
+	)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	)
+	completionList = filterOutKeywordSuggestions(completionList)
+	labels := completionLabelsByKind(completionList)
+
+	assert.Equal(t, []protocol.CompletionItemKind{protocol.CompletionItemKindFunction}, labels["args"])
+	assert.NotContains(t, labels, "local_args")
+	assert.NotContains(t, labels, "window")
+	assert.NotContains(t, labels, "show_window")
+}
+
+func TestBuildCompletionList_stdlib_import_with_module_path_from_source_and_cache(t *testing.T) {
+	version := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+	cacheFile, err := stdlib.GetStdlibCacheFile(version)
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(cacheFile))
+	t.Cleanup(func() { _ = os.Remove(cacheFile) })
+
+	libRoot := t.TempDir()
+	stdIODir := filepath.Join(libRoot, "std", "io")
+	require.NoError(t, os.MkdirAll(stdIODir, 0755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(stdIODir, "io.c3"),
+		[]byte(`module std::io;
+		fn void printfn(String format, args...) {}`),
+		0644,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(stdIODir, "stream.c3"),
+		[]byte(`module std::io;
+		struct OutStream {}`),
+		0644,
+	))
+
+	assertStdIOCompletions := func(t *testing.T) {
+		t.Helper()
+
+		state := NewTestState()
+		state.state.SetLanguageVersion(version, libRoot)
+		cursorlessBody, position := parseBodyWithCursor(
+			`module app;
+			import std::io;
+
+			fn void main() {
+				io::pri|||
+			}`,
+		)
+		state.registerDoc("app.c3", cursorlessBody)
+
+		search := NewSearchWithoutLog()
+		completionList := search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		)
+		labels := completionLabelsByKind(filterOutKeywordSuggestions(completionList))
+
+		assert.Contains(t, labels, "printfn", "expected std::io completions, got: %v", completionList)
+		assert.Contains(t, labels["printfn"], protocol.CompletionItemKindFunction)
+	}
+
+	t.Run("source build", assertStdIOCompletions)
+	t.Run("cache load", assertStdIOCompletions)
 }
 
 func TestBuildCompletionList_cross_module_private_filtered(t *testing.T) {
