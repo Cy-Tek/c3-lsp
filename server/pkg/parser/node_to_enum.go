@@ -51,7 +51,7 @@ func (p *Parser) nodeToEnum(node *sitter.Node, currentModule *idx.Module, docId 
 	var associatedParameters []idx.Variable
 
 	module := currentModule.GetModuleString()
-	enumRange := idx.NewRangeFromTreeSitterPositions(node.StartPoint(), node.EndPoint())
+	enumRange := declarationRange(node)
 
 	nameNode := node.ChildByFieldName("name")
 	name := ""

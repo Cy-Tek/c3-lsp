@@ -1,6 +1,8 @@
 package parser
 
 import (
+	"sort"
+
 	"github.com/pherrymason/c3-lsp/internal/lsp/cst"
 	"github.com/pherrymason/c3-lsp/pkg/cast"
 	"github.com/pherrymason/c3-lsp/pkg/document"
@@ -51,6 +53,7 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 	var lastDocComment *idx.DocComment = nil
 	//subtyptingToResolve := []StructWithSubtyping{}
 
+	captures := []*sitter.Node{}
 	for {
 		m, ok := qc.NextMatch()
 		if !ok {
@@ -58,166 +61,186 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 		}
 
 		for _, c := range m.Captures {
-			nodeType := c.Node.Type()
-			nodeEndPoint := idx.NewPositionFromTreeSitterPoint(c.Node.EndPoint())
-			if nodeType != "module_declaration" && nodeType != "doc_comment" {
-				moduleSymbol = parsedModules.GetOrInitModule(
-					lastModuleName,
-					&doc.URI,
-					doc.ContextSyntaxTree.RootNode(),
-					anonymousModuleName,
-				)
+			captures = append(captures, c.Node)
+		}
+	}
+
+	sort.SliceStable(captures, func(i, j int) bool {
+		left := captures[i]
+		right := captures[j]
+		if left.StartByte() == right.StartByte() {
+			return left.EndByte() < right.EndByte()
+		}
+
+		return left.StartByte() < right.StartByte()
+	})
+
+	for _, node := range captures {
+		nodeType := node.Type()
+		nodeEndPoint := idx.NewPositionFromTreeSitterPoint(node.EndPoint())
+
+		if nodeType != "module_declaration" && nodeType != "doc_comment" {
+			moduleSymbol = parsedModules.GetOrInitModule(
+				lastModuleName,
+				&doc.URI,
+				doc.ContextSyntaxTree.RootNode(),
+				anonymousModuleName,
+			)
+		}
+
+		switch nodeType {
+		case "doc_comment":
+			lastDocComment = cast.ToPtr(p.nodeToDocComment(node, sourceCode))
+		case "module_declaration":
+			anonymousModuleName = false
+			module, _, _ := p.nodeToModule(doc, node, sourceCode)
+			lastModuleName = module.GetName()
+			moduleSymbol = parsedModules.UpdateOrInitModule(
+				module,
+				doc.ContextSyntaxTree.RootNode(),
+			)
+
+			start := declarationRange(node).Start
+			moduleSymbol.SetStartPosition(start)
+			moduleSymbol.ChangeModule(lastModuleName)
+
+			if lastDocComment != nil {
+				moduleSymbol.SetDocComment(lastDocComment)
 			}
 
-			switch nodeType {
-			case "doc_comment":
-				lastDocComment = cast.ToPtr(p.nodeToDocComment(c.Node, sourceCode))
-			case "module_declaration":
-				anonymousModuleName = false
-				module, _, _ := p.nodeToModule(doc, c.Node, sourceCode)
-				lastModuleName = module.GetName()
-				moduleSymbol = parsedModules.UpdateOrInitModule(
-					module,
-					doc.ContextSyntaxTree.RootNode(),
-				)
+		case "import_declaration":
+			imports := p.nodeToImport(doc, node, sourceCode)
+			moduleSymbol.AddImports(imports)
 
-				start := c.Node.StartPoint()
-				moduleSymbol.
-					SetStartPosition(idx.NewPositionFromTreeSitterPoint(start))
+		case "declaration":
+			variables := p.variableDeclarationNodeToVariable(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddVariables(variables)
+			pendingToResolve.AddVariableType(variables, moduleSymbol)
 
-				moduleSymbol.SetStartPosition(idx.NewPositionFromTreeSitterPoint(start))
-				moduleSymbol.ChangeModule(lastModuleName)
+			if lastDocComment != nil {
+				for _, v := range variables {
+					v.SetDocComment(lastDocComment)
+				}
+			}
+
+		case "func_definition", "func_declaration":
+			function, err := p.nodeToFunction(node, moduleSymbol, &doc.URI, sourceCode)
+			if err == nil {
+				moduleSymbol.AddFunction(&function)
+				pendingToResolve.AddFunctionTypes(&function, moduleSymbol)
 
 				if lastDocComment != nil {
-					moduleSymbol.SetDocComment(lastDocComment)
+					function.SetDocComment(lastDocComment)
 				}
+			}
 
-			case "import_declaration":
-				imports := p.nodeToImport(doc, c.Node, sourceCode)
-				moduleSymbol.AddImports(imports)
+		case "enum_declaration":
+			enum := p.nodeToEnum(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddEnum(&enum)
 
-			case "declaration":
-				variables := p.variableDeclarationNodeToVariable(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddVariables(variables)
-				pendingToResolve.AddVariableType(variables, moduleSymbol)
+			if lastDocComment != nil {
+				enum.SetDocComment(lastDocComment)
+			}
 
-				if lastDocComment != nil {
-					for _, v := range variables {
-						v.SetDocComment(lastDocComment)
-					}
-				}
+		case "constdef_declaration":
+			constdef := p.nodeToConstDef(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddConstDef(&constdef)
 
-			case "func_definition", "func_declaration":
-				function, err := p.nodeToFunction(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				if err == nil {
-					moduleSymbol.AddFunction(&function)
-					pendingToResolve.AddFunctionTypes(&function, moduleSymbol)
+			if lastDocComment != nil {
+				constdef.SetDocComment(lastDocComment)
+			}
 
-					if lastDocComment != nil {
-						function.SetDocComment(lastDocComment)
-					}
-				}
+		case "struct_declaration":
+			strukt, membersNeedingSubtypingResolve := p.nodeToStruct(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddStruct(&strukt)
+			if len(membersNeedingSubtypingResolve) > 0 {
+				pendingToResolve.AddStructSubtype(&strukt, membersNeedingSubtypingResolve)
+			}
 
-			case "enum_declaration":
-				enum := p.nodeToEnum(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddEnum(&enum)
+			pendingToResolve.AddStructMemberTypes(&strukt, moduleSymbol)
 
-				if lastDocComment != nil {
-					enum.SetDocComment(lastDocComment)
-				}
+			if lastDocComment != nil {
+				strukt.SetDocComment(lastDocComment)
+			}
 
-			case "struct_declaration":
-				strukt, membersNeedingSubtypingResolve := p.nodeToStruct(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddStruct(&strukt)
-				if len(membersNeedingSubtypingResolve) > 0 {
-					pendingToResolve.AddStructSubtype(&strukt, membersNeedingSubtypingResolve)
-				}
+		case "bitstruct_declaration":
+			bitstruct := p.nodeToBitStruct(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddBitstruct(&bitstruct)
 
-				pendingToResolve.AddStructMemberTypes(&strukt, moduleSymbol)
-
-				if lastDocComment != nil {
-					strukt.SetDocComment(lastDocComment)
-				}
-
-			case "bitstruct_declaration":
-				bitstruct := p.nodeToBitStruct(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddBitstruct(&bitstruct)
-
-				if lastDocComment != nil {
-					bitstruct.SetDocComment(lastDocComment)
-				}
+			if lastDocComment != nil {
+				bitstruct.SetDocComment(lastDocComment)
+			}
 
 			// TODO: @0.7.7 rename internal methods/structs from Def -> Alias
-			case "alias_declaration":
-				def := p.nodeToDef(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddDef(&def)
-				pendingToResolve.AddDefType(&def, moduleSymbol)
+		case "alias_declaration":
+			def := p.nodeToDef(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddDef(&def)
+			pendingToResolve.AddDefType(&def, moduleSymbol)
 
-				if lastDocComment != nil {
-					def.SetDocComment(lastDocComment)
-				}
+			if lastDocComment != nil {
+				def.SetDocComment(lastDocComment)
+			}
 
 			// TODO: @0.7.7 rename internal methods/structs from Distinct  -> TypeDef
-			case "typedef_declaration":
-				distinct := p.nodeToDistinct(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddDistinct(&distinct)
-				pendingToResolve.AddDistinctType(&distinct, moduleSymbol)
+		case "typedef_declaration":
+			distinct := p.nodeToDistinct(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddDistinct(&distinct)
+			pendingToResolve.AddDistinctType(&distinct, moduleSymbol)
 
-				if lastDocComment != nil {
-					distinct.SetDocComment(lastDocComment)
-				}
+			if lastDocComment != nil {
+				distinct.SetDocComment(lastDocComment)
+			}
 
-			case "const_declaration":
-				_const := p.nodeToConstant(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddVariable(&_const)
+		case "const_declaration":
+			_const := p.nodeToConstant(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddVariable(&_const)
 
-				if lastDocComment != nil {
-					_const.SetDocComment(lastDocComment)
-				}
+			if lastDocComment != nil {
+				_const.SetDocComment(lastDocComment)
+			}
 
 			// TODO: @0.7.7 rename internal methods/structs from Fault -> FaultDef
-			case "faultdef_declaration":
-				fault := p.nodeToFault(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddFault(&fault)
+		case "faultdef_declaration":
+			fault := p.nodeToFault(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddFault(&fault)
 
-				if lastDocComment != nil {
-					fault.SetDocComment(lastDocComment)
-				}
-
-			case "interface_declaration":
-				interf := p.nodeToInterface(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				moduleSymbol.AddInterface(&interf)
-
-				if lastDocComment != nil {
-					interf.SetDocComment(lastDocComment)
-				}
-
-			case "macro_declaration":
-				macro, err := p.nodeToMacro(c.Node, moduleSymbol, &doc.URI, sourceCode)
-				if err == nil {
-					moduleSymbol.AddFunction(&macro)
-
-					if lastDocComment != nil {
-						macro.SetDocComment(lastDocComment)
-					}
-				}
-			default:
-				// TODO test that module ends up with wrong endPosition
-				// when this source code:
-				// int variable = 3;
-				// fn void main() {
-				// int value = 4;
-				// v
-				// }
-				lastDocComment = nil
-				continue
+			if lastDocComment != nil {
+				fault.SetDocComment(lastDocComment)
 			}
 
-			if nodeType != "doc_comment" {
-				// Ensure the next node won't receive the same doc comment
-				lastDocComment = nil
-				moduleSymbol.SetEndPosition(nodeEndPoint)
+		case "interface_declaration":
+			interf := p.nodeToInterface(node, moduleSymbol, &doc.URI, sourceCode)
+			moduleSymbol.AddInterface(&interf)
+
+			if lastDocComment != nil {
+				interf.SetDocComment(lastDocComment)
 			}
+
+		case "macro_declaration":
+			macro, err := p.nodeToMacro(node, moduleSymbol, &doc.URI, sourceCode)
+			if err == nil {
+				moduleSymbol.AddFunction(&macro)
+
+				if lastDocComment != nil {
+					macro.SetDocComment(lastDocComment)
+				}
+			}
+		default:
+			// TODO test that module ends up with wrong endPosition
+			// when this source code:
+			// int variable = 3;
+			// fn void main() {
+			// int value = 4;
+			// v
+			// }
+			lastDocComment = nil
+			continue
+		}
+
+		if nodeType != "doc_comment" {
+			// Ensure the next node won't receive the same doc comment
+			lastDocComment = nil
+			moduleSymbol.SetEndPosition(nodeEndPoint)
 		}
 	}
 

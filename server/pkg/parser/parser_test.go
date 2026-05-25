@@ -928,7 +928,7 @@ func TestExtractSymbols_find_imports(t *testing.T) {
 func TestExtractSymbols_module_with_generics(t *testing.T) {
 
 	//module std::atomic::types{Type};
-	source := `module foo_test{Type1, Type2};
+	source := `module foo_test<Type1, Type2>;
 		struct Foo
 		{
 			Type1 a;
@@ -938,7 +938,7 @@ func TestExtractSymbols_module_with_generics(t *testing.T) {
 			return foo.a + b;
 		}
 
-		module foo::another::deep{Type};
+		module foo::another::deep<Type>;
 		int bar = 0;`
 
 	doc := document.NewDocument("docid", source)
@@ -971,4 +971,91 @@ func TestExtractSymbols_module_with_generics(t *testing.T) {
 
 	module = symbols.Get("foo::another::deep")
 	assert.Equal(t, "foo::another::deep", module.GetName())
+}
+
+// TestExtractSymbols_module_with_C3_08_angle_generics verifies the current C3
+// generic module declaration form keeps the same symbol-table behavior as the
+// deprecated brace form.
+func TestExtractSymbols_module_with_C3_08_angle_generics(t *testing.T) {
+	source := `module foo_test <Type1, Type2>;
+		struct Foo
+		{
+			Type1 a;
+		}
+		fn Type2 test(Type2 b, Foo *foo)
+		{
+			return foo.a + b;
+		}`
+
+	doc := document.NewDocument("docid", source)
+	parser := createParser()
+	symbols, _ := parser.ParseSymbols(&doc)
+
+	module := symbols.Get("foo_test")
+	assert.Equal(t, "foo_test", module.GetName())
+
+	generic, ok := module.GenericParameters["Type1"]
+	assert.True(t, ok, "genericParams: %v", module.GenericParameters)
+	assert.Equal(t, "Type1", generic.GetName())
+	assert.Equal(t, findRange(source, "Type1"), generic.GetIdRange())
+
+	generic, ok = module.GenericParameters["Type2"]
+	assert.True(t, ok, "genericParams: %v", module.GenericParameters)
+	assert.Equal(t, "Type2", generic.GetName())
+	assert.Equal(t, findRange(source, "Type2"), generic.GetIdRange())
+
+	strukt := module.Structs["Foo"]
+	sms := strukt.GetMembers()
+	assert.True(t, sms[0].GetType().IsGenericArgument())
+}
+
+// TestExtractSymbols_constdef indexes C3 0.8 constdef declarations as named
+// module symbols with addressable constants for completion and definition.
+func TestExtractSymbols_constdef(t *testing.T) {
+	source := `module input;
+		constdef KeyCode
+		{
+			UNKNOWN = 0,
+			RETURN = 13,
+			ESCAPE = 27,
+		}`
+
+	doc := document.NewDocument("docid", source)
+	parser := createParser()
+	symbols, _ := parser.ParseSymbols(&doc)
+
+	module := symbols.Get("input")
+	constdef, ok := module.ConstDefs["KeyCode"]
+	assert.True(t, ok, "constdefs: %v", module.ConstDefs)
+	assert.Equal(t, "KeyCode", constdef.GetName())
+	assert.Equal(t, findRange(source, "KeyCode"), constdef.GetIdRange())
+
+	assert.True(t, constdef.HasConstant("UNKNOWN"))
+	assert.True(t, constdef.HasConstant("RETURN"))
+	assert.True(t, constdef.HasConstant("ESCAPE"))
+	assert.Equal(t, findRange(source, "RETURN"), constdef.GetConstant("RETURN").GetIdRange())
+}
+
+// TestParser_acceptsC3_08GenericDeclarationForms guards the parser refresh
+// against common C3 0.8 generic declarations that do not yet have full symbol
+// modeling in the MVP.
+func TestParser_acceptsC3_08GenericDeclarationForms(t *testing.T) {
+	source := `module generic_forms;
+
+		struct Box <Type>
+		{
+			Type value;
+		}
+
+		fn Type identity(Type value) <Type>
+		{
+			return value;
+		}
+
+		alias IntBox = Box {int};
+		alias int_identity = identity {int};`
+
+	doc := document.NewDocument("docid", source)
+
+	assert.False(t, doc.ContextSyntaxTree.RootNode().HasError(), doc.ContextSyntaxTree.RootNode().String())
 }

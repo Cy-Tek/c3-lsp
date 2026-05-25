@@ -40,12 +40,13 @@ alias_declaration: $ => seq(
 func (p *Parser) nodeToDef(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) idx.Def {
 	//fmt.Println(node)
 	// TODO: attributes
+	docRange := declarationRange(node)
 	defBuilder := idx.NewDefBuilder("", currentModule.GetModuleString(), *docId).
 		WithDocumentRange(
-			uint(node.StartPoint().Row),
-			uint(node.StartPoint().Column),
-			uint(node.EndPoint().Row),
-			uint(node.EndPoint().Column),
+			docRange.Start.Line,
+			docRange.Start.Character,
+			docRange.End.Line,
+			docRange.End.Character,
 		)
 	if nameNode := node.ChildByFieldName("name"); nameNode != nil {
 		defBuilder.WithName(nameNode.Content(sourceCode)).

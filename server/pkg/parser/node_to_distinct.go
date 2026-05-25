@@ -20,12 +20,13 @@ distinct_declaration: $ => seq(
 */
 func (p *Parser) nodeToDistinct(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) idx.Distinct {
 
+	docRange := declarationRange(node)
 	distinctBuilder := idx.NewDistinctBuilder("", currentModule.GetModuleString(), *docId).
 		WithDocumentRange(
-			uint(node.StartPoint().Row),
-			uint(node.StartPoint().Column),
-			uint(node.EndPoint().Row),
-			uint(node.EndPoint().Column),
+			docRange.Start.Line,
+			docRange.Start.Character,
+			docRange.End.Line,
+			docRange.End.Character,
 		)
 
 	nameNode := node.ChildByFieldName("name")

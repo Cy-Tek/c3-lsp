@@ -3,6 +3,7 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/pherrymason/c3-lsp/pkg/cast"
 	"github.com/pherrymason/c3-lsp/pkg/option"
@@ -27,7 +28,7 @@ import (
 */
 func (p *Parser) nodeToFunction(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) (idx.Function, error) {
 	var typeIdentifier string
-	funcHeader := node.Child(1)
+	funcHeader := childByType(node, "func_header")
 
 	if funcHeader == nil {
 		return idx.Function{}, errors.New("child node not found")
@@ -47,10 +48,10 @@ func (p *Parser) nodeToFunction(node *sitter.Node, currentModule *idx.Module, do
 
 	var argumentIds []string
 	var arguments []*idx.Variable
-	parameters := node.Child(2)
+	parameters := childByType(node, "func_param_list")
 	parameterIndex := 0
 
-	if parameters.ChildCount() > 2 {
+	if parameters != nil && parameters.ChildCount() > 2 {
 		for i := uint32(0); i < parameters.ChildCount(); i++ {
 			argNode := parameters.Child(int(i))
 			if argNode.Type() != "param" {
@@ -80,8 +81,7 @@ func (p *Parser) nodeToFunction(node *sitter.Node, currentModule *idx.Module, do
 			*docId,
 			idx.NewRangeFromTreeSitterPositions(nameNode.StartPoint(),
 				nameNode.EndPoint()),
-			idx.NewRangeFromTreeSitterPositions(node.StartPoint(),
-				node.EndPoint()),
+			declarationRange(node),
 			protocol.CompletionItemKindFunction,
 		)
 	} else {
@@ -93,8 +93,7 @@ func (p *Parser) nodeToFunction(node *sitter.Node, currentModule *idx.Module, do
 			*docId,
 			idx.NewRangeFromTreeSitterPositions(nameNode.StartPoint(),
 				nameNode.EndPoint()),
-			idx.NewRangeFromTreeSitterPositions(node.StartPoint(),
-				node.EndPoint()),
+			declarationRange(node),
 		)
 	}
 
@@ -263,10 +262,17 @@ func (p *Parser) nodeToArgument(argNode *sitter.Node, methodIdentifier string, c
 */
 func (p *Parser) nodeToMacro(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) (idx.Function, error) {
 	var nameNode *sitter.Node
-	macroHeader := node.Child(1)
+	if containsNodeType(node, "ERROR") {
+		return idx.Function{}, errors.New("invalid macro declaration")
+	}
+
+	macroHeader := childByType(node, "macro_header")
 
 	if macroHeader == nil {
 		return idx.Function{}, errors.New("child node not found")
+	}
+	if strings.HasPrefix(macroHeader.Content(sourceCode), "fn ") {
+		return idx.Function{}, errors.New("invalid macro header")
 	}
 
 	nameNode = macroHeader.ChildByFieldName("name")
@@ -292,10 +298,10 @@ func (p *Parser) nodeToMacro(node *sitter.Node, currentModule *idx.Module, docId
 
 	var argumentIds []string
 	arguments := []*idx.Variable{}
-	parameters := node.Child(2)
+	parameters := childByType(node, "macro_param_list")
 	parameterIndex := 0
 
-	if parameters.ChildCount() > 2 {
+	if parameters != nil && parameters.ChildCount() > 2 {
 		for i := uint32(0); i < parameters.ChildCount(); i++ {
 			var argument *idx.Variable
 			argNode := parameters.Child(int(i))
@@ -346,6 +352,9 @@ func (p *Parser) nodeToMacro(node *sitter.Node, currentModule *idx.Module, docId
 	}
 
 	macroName := nameNode.Content(sourceCode)
+	if macroName == "fn" {
+		return idx.Function{}, errors.New("invalid macro name")
+	}
 
 	var symbol idx.Function
 	if typeIdentifier != "" {
@@ -358,8 +367,7 @@ func (p *Parser) nodeToMacro(node *sitter.Node, currentModule *idx.Module, docId
 			*docId,
 			idx.NewRangeFromTreeSitterPositions(nameNode.StartPoint(),
 				nameNode.EndPoint()),
-			idx.NewRangeFromTreeSitterPositions(node.StartPoint(),
-				node.EndPoint()),
+			declarationRange(node),
 			protocol.CompletionItemKindFunction,
 		)
 	} else {
@@ -371,8 +379,7 @@ func (p *Parser) nodeToMacro(node *sitter.Node, currentModule *idx.Module, docId
 			*docId,
 			idx.NewRangeFromTreeSitterPositions(nameNode.StartPoint(),
 				nameNode.EndPoint()),
-			idx.NewRangeFromTreeSitterPositions(node.StartPoint(),
-				node.EndPoint()),
+			declarationRange(node),
 		)
 	}
 

@@ -59,9 +59,10 @@ func TestLanguage_findClosestSymbolDeclaration_ignores_keywords(t *testing.T) {
 	}{
 		{"void"}, {"bool"}, {"char"}, {"double"},
 		{"float"}, {"float16"}, {"int128"}, {"ichar"},
-		{"int"}, {"iptr"}, {"isz"}, {"long"},
+		{"int"}, {"iptr"}, {"sz"}, {"long"},
 		{"short"}, {"uint128"}, {"uint"}, {"ulong"},
 		{"uptr"}, {"ushort"}, {"usz"}, {"float128"},
+		{"untypedlist"},
 		{"any"}, {"fault"}, {"typeid"}, {"assert"},
 		{"asm"}, {"bitstruct"}, {"break"}, {"case"},
 		{"catch"}, {"const"}, {"continue"}, {"alias"},
@@ -76,12 +77,11 @@ func TestLanguage_findClosestSymbolDeclaration_ignores_keywords(t *testing.T) {
 		{"$alignof"}, {"$assert"}, {"$case"}, {"$default"},
 		{"$defined"}, {"$echo"}, {"$embed"}, {"$exec"},
 		{"$else"}, {"$endfor"}, {"$endforeach"}, {"$endif"},
-		{"$endswitch"}, {"$eval"}, {"$evaltype"}, {"$error"},
-		{"$extnameof"}, {"$for"}, {"$foreach"}, {"$if"},
-		{"$include"}, {"$nameof"}, {"$offsetof"}, {"$qnameof"},
-		{"$sizeof"}, {"$stringify"}, {"$switch"}, {"$typefrom"},
-		{"$typeof"}, {"$vacount"}, {"$vatype"}, {"$vaconst"},
-		{"$vaarg"}, {"$vaexpr"}, {"$vasplat"},
+		{"$endswitch"}, {"$eval"}, {"$error"}, {"$expand"},
+		{"$for"}, {"$foreach"}, {"$if"},
+		{"$include"}, {"$reflect"},
+		{"$stringify"}, {"$switch"}, {"$Typefrom"},
+		{"$Typeof"}, {"$vaarg"},
 	}
 	parser := createParser()
 	logger := &MockLogger{

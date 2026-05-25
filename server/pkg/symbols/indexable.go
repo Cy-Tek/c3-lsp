@@ -17,6 +17,8 @@ const (
 	EnumeratorSymbolType
 	FaultSymbolType
 	FaultConstantType
+	ConstDefSymbolType
+	ConstDefConstantType
 	StructSymbolType
 	StructMemberSymbolType
 	BitstructSymbolType

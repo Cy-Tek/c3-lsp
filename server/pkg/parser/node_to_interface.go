@@ -23,7 +23,11 @@ func (p *Parser) nodeToInterface(node *sitter.Node, currentModule *idx.Module, d
 		case "interface_body":
 			for i := 0; i < int(n.ChildCount()); i++ {
 				m := n.Child(i)
-				if m.Type() == "func_declaration" {
+				if m.Type() == "interface_func_declaration" {
+					m = childByType(m, "func_declaration")
+				}
+
+				if m != nil && m.Type() == "func_declaration" {
 					fun, err := p.nodeToFunction(m, currentModule, docId, sourceCode)
 					if err == nil {
 						methods = append(methods, &fun)
@@ -39,7 +43,7 @@ func (p *Parser) nodeToInterface(node *sitter.Node, currentModule *idx.Module, d
 		currentModule.GetModuleString(),
 		*docId,
 		idx.NewRangeFromTreeSitterPositions(nameNode.StartPoint(), nameNode.EndPoint()),
-		idx.NewRangeFromTreeSitterPositions(node.StartPoint(), node.EndPoint()),
+		declarationRange(node),
 	)
 
 	_interface.AddMethods(methods)
