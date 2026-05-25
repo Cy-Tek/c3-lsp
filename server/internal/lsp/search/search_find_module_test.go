@@ -468,7 +468,7 @@ func TestProjectState_findClosestSymbolDeclaration_in_imported_modules(t *testin
 func TestResolve_generic_module_parameters(t *testing.T) {
 	state := NewTestState()
 
-	moduleSource := `module foo_test{Type1, Type2};
+	moduleSource := `module foo_test<Type1, Type2>;
 		struct Foo
 		{
 			Type1 a;
@@ -497,7 +497,7 @@ func TestResolve_generic_module_parameters(t *testing.T) {
 func TestResolve_generic_module_parameters_with_auto_ranges(t *testing.T) {
 	state := NewTestState()
 
-	moduleSource := `module foo_test{Type1, Type2};
+	moduleSource := `module foo_test<Type1, Type2>;
 		struct Foo
 		{
 			Type1 a;
@@ -521,7 +521,7 @@ func TestResolve_generic_module_parameters_with_auto_ranges(t *testing.T) {
 	assert.Equal(t, "Type2", genericParameter.GetName())
 
 	// There are 2 occurrences of "Type2" in the source:
-	// 1st: in the generic module declaration `module foo_test{Type1, Type2};`
+	// 1st: in the generic module declaration `module foo_test<Type1, Type2>;`
 	// 2nd: in the return type of the function `fn Type2 test(...)`
 	// 3rd: in the parameter `fn Type2 test(Type2 b, ...)`
 	//

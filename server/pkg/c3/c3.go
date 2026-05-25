@@ -1,13 +1,16 @@
 package c3
 
+// keywords is the C3 0.8 reserved-word and compile-time-token surface used by
+// completion, filtering, and symbol lookup.
+//
 // ref: https://c3-lang.org/implementation-details/grammar/#keywords
 var keywords = map[string]struct{}{
 	"void": {}, "bool": {}, "char": {}, "double": {},
 	"float": {}, "float16": {}, "int128": {}, "ichar": {},
-	"int": {}, "iptr": {}, "isz": {}, "long": {},
+	"int": {}, "iptr": {}, "sz": {}, "long": {},
 	"short": {}, "uint128": {}, "uint": {}, "ulong": {},
 	"uptr": {}, "ushort": {}, "usz": {}, "float128": {},
-	"any": {}, "fault": {}, "typeid": {}, "assert": {},
+	"any": {}, "fault": {}, "typeid": {}, "untypedlist": {}, "assert": {},
 	"asm": {}, "bitstruct": {}, "break": {}, "case": {},
 	"catch": {}, "const": {}, "continue": {}, "alias": {},
 	"default": {}, "defer": {}, "typedef": {}, "do": {},
@@ -22,18 +25,20 @@ var keywords = map[string]struct{}{
 	"$alignof": {}, "$assert": {}, "$case": {}, "$default": {},
 	"$defined": {}, "$echo": {}, "$embed": {}, "$exec": {},
 	"$else": {}, "$endfor": {}, "$endforeach": {}, "$endif": {},
-	"$endswitch": {}, "$eval": {}, "$evaltype": {}, "$error": {},
-	"$extnameof": {}, "$for": {}, "$foreach": {}, "$if": {},
-	"$include": {}, "$nameof": {}, "$offsetof": {}, "$qnameof": {},
-	"$sizeof": {}, "$stringify": {}, "$switch": {}, "$typefrom": {},
-	"$typeof": {}, "$vacount": {}, "$vatype": {}, "$vaconst": {},
-	"$vaarg": {}, "$vaexpr": {}, "$vasplat": {},
+	"$endswitch": {}, "$eval": {}, "$error": {}, "$expand": {},
+	"$for": {}, "$foreach": {}, "$if": {},
+	"$include": {}, "$reflect": {},
+	"$stringify": {}, "$switch": {}, "$Typefrom": {},
+	"$Typeof": {}, "$vaarg": {},
 }
 
+// Keywords returns the C3 language tokens that should be treated as reserved
+// words by completion and symbol lookup.
 func Keywords() map[string]struct{} {
 	return keywords
 }
 
+// IsLanguageKeyword reports whether symbol is a reserved C3 language token.
 func IsLanguageKeyword(symbol string) bool {
 	_, exists := keywords[symbol]
 	return exists

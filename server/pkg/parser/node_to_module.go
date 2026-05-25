@@ -83,6 +83,11 @@ func (p *Parser) nodeToImport(doc *document.Document, node *sitter.Node, sourceC
 		n := node.Child(i)
 
 		switch n.Type() {
+		case "import_path":
+			pathNode := childByType(n, "path_ident")
+			if pathNode != nil {
+				imports = append(imports, pathNode.Content(sourceCode))
+			}
 		case "path_ident":
 			temp_mod := ""
 			for m := 0; m < int(n.ChildCount()); m++ {

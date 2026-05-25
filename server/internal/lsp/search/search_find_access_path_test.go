@@ -873,7 +873,7 @@ func TestProjectState_findClosestSymbolDeclaration_access_path_with_generics(t *
 
 		state.registerDoc(
 			"list.c3",
-			`module list{Type};
+			`module list<Type>;
 			struct List (Printable)
 			{
 				usz size;

@@ -9,8 +9,12 @@ import (
 )
 
 type Module struct {
-	Variables         map[string]*Variable
-	Enums             map[string]*Enum
+	Variables map[string]*Variable
+	Enums     map[string]*Enum
+	// ConstDefs stores C3 constdef declarations by name for direct lookup while
+	// the embedded child index keeps their constants visible to generic symbol
+	// traversal.
+	ConstDefs         map[string]*ConstDef
 	Faults            []*Fault
 	Structs           map[string]*Struct
 	Bitstructs        map[string]*Bitstruct
@@ -28,6 +32,7 @@ func NewModule(name string, docId string, idRange Range, docRange Range) *Module
 	return &Module{
 		Variables:         make(map[string]*Variable),
 		Enums:             make(map[string]*Enum),
+		ConstDefs:         make(map[string]*ConstDef),
 		Faults:            []*Fault{},
 		Structs:           make(map[string]*Struct),
 		Bitstructs:        make(map[string]*Bitstruct),
@@ -65,6 +70,18 @@ func (m *Module) AddVariables(variables []*Variable) {
 func (m *Module) AddEnum(enum *Enum) *Module {
 	m.Enums[enum.Name] = enum
 	m.Insert(enum)
+
+	return m
+}
+
+// AddConstDef registers constDef as a module-level C3 constdef declaration.
+//
+// The symbol is stored by name for direct lookup and inserted into the module's
+// child index so completion, hover, and definition search see the declaration
+// and can traverse into its constants.
+func (m *Module) AddConstDef(constDef *ConstDef) *Module {
+	m.ConstDefs[constDef.Name] = constDef
+	m.Insert(constDef)
 
 	return m
 }

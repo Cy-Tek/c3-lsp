@@ -6,7 +6,7 @@ ASSETS_DIR = assets
 TREE_SITTER_GENERATE_ABI = 14
 TREE_SITTER_DIR = $(ASSETS_DIR)/tree-sitter-c3
 TREE_SITTER_GIT = git@github.com:c3lang/tree-sitter-c3.git
-TREE_SITTER_COMMIT = 2c04e78
+TREE_SITTER_COMMIT = 9b4eebce4e8b367acb9d5267f04358d5888b3829
 
 C3C_DIR = $(ASSETS_DIR)/c3c
 C3C_GIT = git@github.com:c3lang/c3c.git
