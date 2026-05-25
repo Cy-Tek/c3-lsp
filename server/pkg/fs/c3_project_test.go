@@ -60,6 +60,32 @@ func TestReadC3ProjectConfig_InvalidJSON(t *testing.T) {
 	assert.Nil(t, config)
 }
 
+func TestFindC3ProjectRoot_FindsNearestProjectJSON(t *testing.T) {
+	tmpDir := t.TempDir()
+	outerProject := filepath.Join(tmpDir, "outer")
+	innerProject := filepath.Join(outerProject, "src", "feature")
+	nestedDir := filepath.Join(innerProject, "module")
+	require.NoError(t, os.MkdirAll(nestedDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(outerProject, "project.json"), []byte("{}"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(innerProject, "project.json"), []byte("{}"), 0644))
+
+	root, found, err := FindC3ProjectRoot(nestedDir)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, innerProject, root)
+}
+
+func TestFindC3ProjectRoot_NotFound(t *testing.T) {
+	tmpDir := t.TempDir()
+	nestedDir := filepath.Join(tmpDir, "src", "feature")
+	require.NoError(t, os.MkdirAll(nestedDir, 0755))
+
+	root, found, err := FindC3ProjectRoot(nestedDir)
+	require.NoError(t, err)
+	assert.False(t, found)
+	assert.Empty(t, root)
+}
+
 func TestResolveDependencies_NilConfig(t *testing.T) {
 	results := ResolveDependencies("/some/path", nil)
 	assert.Nil(t, results)

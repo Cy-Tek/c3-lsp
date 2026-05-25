@@ -44,6 +44,36 @@ func ReadC3ProjectConfig(projectDir string) (*C3ProjectConfig, error) {
 	return &config, nil
 }
 
+// FindC3ProjectRoot searches startDir and its parents for the nearest project.json.
+//
+// The returned root is the directory containing project.json. If no project file
+// is found before the filesystem root, found is false and root is empty. The
+// helper lets LSP workspace initialization start from a nested source directory
+// while still resolving dependency-search-paths relative to the C3 project root.
+func FindC3ProjectRoot(startDir string) (root string, found bool, err error) {
+	current, err := filepath.Abs(startDir)
+	if err != nil {
+		return "", false, fmt.Errorf("error resolving project root start directory: %w", err)
+	}
+
+	for {
+		configPath := filepath.Join(current, "project.json")
+		info, statErr := os.Stat(configPath)
+		if statErr == nil && !info.IsDir() {
+			return current, true, nil
+		}
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return "", false, fmt.Errorf("error checking project.json: %w", statErr)
+		}
+
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", false, nil
+		}
+		current = parent
+	}
+}
+
 // ResolveDependencies resolves each dependency declared in the project config by
 // searching for <dep-name>.c3l directories under each dependency-search-path.
 // Search paths are resolved relative to projectDir.
