@@ -17,6 +17,20 @@ func childByType(node *sitter.Node, nodeType string) *sitter.Node {
 	return nil
 }
 
+// directChildrenByType returns all direct children with the requested
+// tree-sitter type, preserving source order.
+func directChildrenByType(node *sitter.Node, nodeType string) []*sitter.Node {
+	children := []*sitter.Node{}
+	for i := 0; i < int(node.ChildCount()); i++ {
+		child := node.Child(i)
+		if child.Type() == nodeType {
+			children = append(children, child)
+		}
+	}
+
+	return children
+}
+
 // containsNodeType reports whether a node or any descendant has the requested
 // tree-sitter type, which is useful for avoiding symbols from recovered syntax.
 func containsNodeType(node *sitter.Node, nodeType string) bool {

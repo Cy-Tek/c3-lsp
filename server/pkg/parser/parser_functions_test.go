@@ -8,6 +8,10 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func docOnlyMarkdown(body string) string {
+	return "### Documentation\n\n" + body
+}
+
 func TestExtractSymbols_Functions_Definitions(t *testing.T) {
 	source := `fn void test() {
 		return 1;
@@ -95,7 +99,7 @@ func TestExtractSymbols_Functions_Declaration(t *testing.T) {
 			t.Fatalf("function doc is nil")
 		}
 		assert.Equal(t, "abc", fnDoc.GetBody())
-		assert.Equal(t, "abc", fnDoc.DisplayBodyWithContracts())
+		assert.Equal(t, docOnlyMarkdown("abc"), fnDoc.DisplayBodyWithContracts())
 	})
 
 	t.Run("Resolves function with unnamed parameters correctly", func(t *testing.T) {
@@ -219,7 +223,7 @@ jkl`
 		assert.Equal(t, idx.NewRange(8, 10, 8, 14), fn.Get().GetIdRange())
 		assert.Equal(t, idx.NewRange(8, 2, 10, 3), fn.Get().GetDocumentRange())
 		assert.Equal(t, expectedDoc, fn.Get().GetDocComment().GetBody())
-		assert.Equal(t, expectedDoc, fn.Get().GetDocComment().DisplayBodyWithContracts())
+		assert.Equal(t, docOnlyMarkdown(expectedDoc), fn.Get().GetDocComment().DisplayBodyWithContracts())
 	})
 
 	t.Run("Finds function with doc comment with body and contracts", func(t *testing.T) {
@@ -248,16 +252,23 @@ jkl`
 		assert.Equal(t, idx.NewRange(9, 2, 11, 3), fn.Get().GetDocumentRange())
 		assert.Equal(t, `Hello world.
 Hello world.`, fn.Get().GetDocComment().GetBody())
-		assert.Equal(t, `Hello world.
+		assert.Equal(t, `### Documentation
+
+Hello world.
 Hello world.
 
-**@pure**
+### Parameters
 
-**@param** [in] pointer
+- `+"`pointer` `[in]`"+`
 
-**@require** number > 0, number < 1000 : "invalid number"
+### Constraints
 
-**@ensure** return == 1`, fn.Get().GetDocComment().DisplayBodyWithContracts())
+- **Requires:** `+"`number > 0, number < 1000`"+` - "invalid number"
+- **Ensures:** `+"`return == 1`"+`
+
+### Attributes
+
+- `+"`@pure`", fn.Get().GetDocComment().DisplayBodyWithContracts())
 	})
 
 	t.Run("Finds function with doc comment with only contracts", func(t *testing.T) {
@@ -282,13 +293,18 @@ Hello world.
 		assert.Equal(t, idx.NewRange(6, 10, 6, 14), fn.Get().GetIdRange())
 		assert.Equal(t, idx.NewRange(6, 2, 8, 3), fn.Get().GetDocumentRange())
 		assert.Equal(t, "", fn.Get().GetDocComment().GetBody())
-		assert.Equal(t, `**@pure**
+		assert.Equal(t, `### Parameters
 
-**@param** [in] pointer
+- `+"`pointer` `[in]`"+`
 
-**@require** number > 0, number < 1000 : "invalid number"
+### Constraints
 
-**@ensure** return == 1`, fn.Get().GetDocComment().DisplayBodyWithContracts())
+- **Requires:** `+"`number > 0, number < 1000`"+` - "invalid number"
+- **Ensures:** `+"`return == 1`"+`
+
+### Attributes
+
+- `+"`@pure`", fn.Get().GetDocComment().DisplayBodyWithContracts())
 	})
 
 	t.Run("Finds function arguments", func(t *testing.T) {
@@ -334,7 +350,7 @@ Hello world.
 		assert.Equal(t, idx.NewRange(1, 10, 1, 14), fn.Get().GetIdRange())
 		assert.Equal(t, idx.NewRange(1, 2, 1, 37), fn.Get().GetDocumentRange())
 		assert.Equal(t, "func", fn.Get().GetDocComment().GetBody())
-		assert.Equal(t, "func", fn.Get().GetDocComment().DisplayBodyWithContracts())
+		assert.Equal(t, docOnlyMarkdown("func"), fn.Get().GetDocComment().DisplayBodyWithContracts())
 	})
 }
 
@@ -390,7 +406,7 @@ jkl`
 		assert.Equal(t, idx.NewRange(8, 12, 8, 17), fn.Get().GetIdRange())
 		assert.Equal(t, idx.NewRange(8, 2, 10, 3), fn.Get().GetDocumentRange())
 		assert.Equal(t, expectedDoc, fn.Get().GetDocComment().GetBody())
-		assert.Equal(t, expectedDoc, fn.Get().GetDocComment().DisplayBodyWithContracts())
+		assert.Equal(t, docOnlyMarkdown(expectedDoc), fn.Get().GetDocComment().DisplayBodyWithContracts())
 	})
 
 	t.Run("Finds macro arguments", func(t *testing.T) {

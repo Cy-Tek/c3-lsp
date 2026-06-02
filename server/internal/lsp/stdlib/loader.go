@@ -72,7 +72,7 @@ type StdlibCache struct {
 	Modules       []*symbols.Module `json:"modules"`
 }
 
-const stdlibCacheFormatVersion = 2
+const stdlibCacheFormatVersion = 4
 
 // GetStdlibCachePath returns the path where stdlib cache files are stored
 func GetStdlibCachePath() (string, error) {
