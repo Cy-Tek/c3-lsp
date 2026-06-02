@@ -6,7 +6,6 @@ import (
 
 	"github.com/pherrymason/c3-lsp/internal/lsp/project_state"
 	lsp_protocol "github.com/pherrymason/c3-lsp/internal/lsp/protocol"
-	"github.com/pherrymason/c3-lsp/pkg/fs"
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/tliron/glsp"
@@ -40,7 +39,7 @@ func workspaceSymbolsForQuery(state *project_state.ProjectState, query string, s
 		}
 
 		info := lsp_protocol.SymbolInformationFromIndexable(symbol)
-		info.Location.URI = protocol.DocumentUri(fs.ConvertPathToURI(symbol.GetDocumentURI(), stdlibPath))
+		info.Location = symbolLocation(symbol, stdlibPath)
 		infos = append(infos, info)
 	}
 
@@ -58,12 +57,7 @@ func workspaceIndexables(state *project_state.ProjectState) []symbols.Indexable 
 
 	var indexables []symbols.Indexable
 	for _, docID := range docIDs {
-		modules := append([]*symbols.Module(nil), allModules[docID].Modules()...)
-		slices.SortFunc(modules, func(a *symbols.Module, b *symbols.Module) int {
-			return compareSymbolRanges(a.GetDocumentRange(), b.GetDocumentRange())
-		})
-
-		for _, module := range modules {
+		for _, module := range symbols.SortModulesByRange(allModules[docID].Modules()) {
 			indexables = append(indexables, workspaceIndexablesFromModule(module)...)
 		}
 	}
@@ -98,12 +92,7 @@ func workspaceIndexablesFromTopLevel(symbol symbols.Indexable) []symbols.Indexab
 // sortedIndexables orders sibling symbols by source position for stable picker
 // output and deterministic tests.
 func sortedIndexables(indexables []symbols.Indexable) []symbols.Indexable {
-	sorted := append([]symbols.Indexable(nil), indexables...)
-	slices.SortFunc(sorted, func(a symbols.Indexable, b symbols.Indexable) int {
-		return compareSymbolRanges(a.GetDocumentRange(), b.GetDocumentRange())
-	})
-
-	return sorted
+	return symbols.SortIndexablesByRange(indexables)
 }
 
 // workspaceSymbolMatchesQuery reports whether symbol should appear for query.

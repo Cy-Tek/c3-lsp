@@ -39,6 +39,25 @@ fn void main()
 	assert.Contains(t, documentSymbolNames(findDocumentSymbol(t, module.Children, "Window").Children), "width")
 }
 
+func TestDocumentSymbolsForDocumentOrdersChildrenBySourcePositionAcrossSymbolKinds(t *testing.T) {
+	state := newSymbolTestState(t)
+	registerSymbolTestDoc(t, state, "app.c3", `module app;
+
+fn void main()
+{
+}
+
+struct Window
+{
+	int width;
+}`)
+
+	documentSymbols := documentSymbolsForDocument(state, "app.c3")
+
+	require.Len(t, documentSymbols, 1)
+	assert.Equal(t, []string{"main", "Window"}, documentSymbolNames(documentSymbols[0].Children))
+}
+
 func TestDocumentSymbolsForDocumentReturnsEmptyForUnknownDocument(t *testing.T) {
 	state := newSymbolTestState(t)
 
@@ -53,6 +72,7 @@ func TestRegisteredHandlersAdvertiseSymbolProviders(t *testing.T) {
 
 	assert.Equal(t, true, capabilities.DocumentSymbolProvider)
 	assert.Equal(t, true, capabilities.WorkspaceSymbolProvider)
+	assert.Equal(t, true, capabilities.ReferencesProvider)
 }
 
 // documentSymbolNames extracts symbol names for order-sensitive assertions.

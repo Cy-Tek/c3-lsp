@@ -1,9 +1,6 @@
 package server
 
 import (
-	"cmp"
-	"slices"
-
 	"github.com/pherrymason/c3-lsp/internal/lsp/project_state"
 	lsp_protocol "github.com/pherrymason/c3-lsp/internal/lsp/protocol"
 	"github.com/pherrymason/c3-lsp/pkg/symbols"
@@ -35,25 +32,11 @@ func documentSymbolsForDocument(state *project_state.ProjectState, docID string)
 		return []protocol.DocumentSymbol{}
 	}
 
-	modules := append([]*symbols.Module(nil), unitModules.Modules()...)
-	slices.SortFunc(modules, func(a *symbols.Module, b *symbols.Module) int {
-		return compareSymbolRanges(a.GetDocumentRange(), b.GetDocumentRange())
-	})
-
+	modules := symbols.SortModulesByRange(unitModules.Modules())
 	documentSymbols := make([]protocol.DocumentSymbol, 0, len(modules))
 	for _, module := range modules {
 		documentSymbols = append(documentSymbols, lsp_protocol.DocumentSymbolFromIndexable(module))
 	}
 
 	return documentSymbols
-}
-
-// compareSymbolRanges orders symbols by source position so document outlines
-// follow the user's file, not map or insertion implementation details.
-func compareSymbolRanges(a symbols.Range, b symbols.Range) int {
-	if byLine := cmp.Compare(a.Start.Line, b.Start.Line); byLine != 0 {
-		return byLine
-	}
-
-	return cmp.Compare(a.Start.Character, b.Start.Character)
 }

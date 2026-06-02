@@ -133,5 +133,5 @@ func symbolChildren(symbol symbols.Indexable) []symbols.Indexable {
 	children = append(children, symbol.Children()...)
 	children = append(children, symbol.NestedScopes()...)
 
-	return children
+	return symbols.SortIndexablesByRange(children)
 }
