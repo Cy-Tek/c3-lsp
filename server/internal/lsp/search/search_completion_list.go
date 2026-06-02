@@ -22,6 +22,10 @@ import (
 )
 
 func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Position) (bool, string) {
+	if doc.SourceCode.PositionIsPastLastLine(cursorPosition) {
+		return false, ""
+	}
+
 	// Cursor is just right after last char, let's rewind one place
 	position := cursorPosition
 	if cursorPosition.Character > 0 {
@@ -29,6 +33,9 @@ func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Posi
 	}
 
 	index := position.IndexIn(doc.SourceCode.Text)
+	if index >= len(doc.SourceCode.Text) {
+		return false, ""
+	}
 
 	// Read backwards until a separator character is found.
 	startIndex := index
@@ -53,6 +60,10 @@ func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Posi
 // Checks if writing seems to be a chain of components (example: aStruct.aMember)
 // If that's the case, it will return the position of the last character of previous token
 func isCompletingAChain(doc *document.Document, cursorPosition symbols.Position) (bool, symbols.Position) {
+	if doc.SourceCode.PositionIsPastLastLine(cursorPosition) {
+		return false, symbols.Position{}
+	}
+
 	// Cursor is just right after last char, let's rewind one place
 	position := cursorPosition
 	if cursorPosition.Character > 0 {
@@ -60,6 +71,9 @@ func isCompletingAChain(doc *document.Document, cursorPosition symbols.Position)
 	}
 
 	index := position.IndexIn(doc.SourceCode.Text)
+	if index >= len(doc.SourceCode.Text) {
+		return false, symbols.Position{}
+	}
 
 	// Read backwards until a separator character is found.
 	startIndex := index
@@ -94,38 +108,36 @@ func isCompletingAChain(doc *document.Document, cursorPosition symbols.Position)
 	return containsSeparator, previousPosition
 }
 
+// modulePathCompletionContext captures the explicitly typed module path and the
+// member prefix after the final `::`. Completion currently gets its prefix from
+// SourceCode.SymbolInPosition, but keeping both pieces together makes the
+// module-path parsing rule explicit and reusable.
+type modulePathCompletionContext struct {
+	modulePath option.Option[symbols.ModulePath]
+	prefix     string
+}
+
+// modulePathCompletionContextFromSentence parses the raw token-like sentence
+// immediately before the cursor into the module path before the final `::` and
+// the member prefix after it. The final separator is the only one that defines
+// the member boundary, so `std::io::epr` scopes to `std::io`, not `std`.
+func modulePathCompletionContextFromSentence(possibleModulePath string) modulePathCompletionContext {
+	lastModuleSeparator := strings.LastIndex(possibleModulePath, "::")
+	if lastModuleSeparator == -1 {
+		return modulePathCompletionContext{
+			modulePath: option.None[symbols.ModulePath](),
+			prefix:     possibleModulePath,
+		}
+	}
+
+	return modulePathCompletionContext{
+		modulePath: option.Some(symbols.NewModulePathFromString(possibleModulePath[:lastModuleSeparator])),
+		prefix:     possibleModulePath[lastModuleSeparator+2:],
+	}
+}
+
 func extractExplicitModulePath(possibleModulePath string) option.Option[symbols.ModulePath] {
-	// Read backwards until a separator character is found.
-	lastCharIndex := len(possibleModulePath) - 1
-	firstDoubleColonFound := -1
-	separatorsInARow := 0
-
-	for i := lastCharIndex; i >= 0; i-- {
-		r := rune(possibleModulePath[i])
-		//fmt.Printf("%c\n", r)
-		if firstDoubleColonFound == -1 {
-			if r == ':' {
-				separatorsInARow++
-			}
-
-			if separatorsInARow == 2 {
-				firstDoubleColonFound = i
-			}
-		}
-
-		if r != ':' {
-			separatorsInARow = 0
-		}
-
-		if r == '.' {
-			break
-		}
-	}
-
-	if firstDoubleColonFound != -1 {
-		return option.Some(symbols.NewModulePathFromString(possibleModulePath[0:firstDoubleColonFound]))
-	}
-	return option.None[symbols.ModulePath]()
+	return modulePathCompletionContextFromSentence(possibleModulePath).modulePath
 }
 
 // Obtains a doc comment's representation as markup, or nil.
@@ -150,6 +162,47 @@ func GetCompletionDetail(s symbols.Indexable) *string {
 	} else {
 		return &detail
 	}
+}
+
+// completionItemForIndexable builds the common LSP completion shape for a
+// symbol-backed item. Specialized completion contexts may add a TextEdit after
+// construction when the client should replace a range different from its normal
+// word boundary.
+func completionItemForIndexable(s symbols.Indexable) protocol.CompletionItem {
+	kind := s.GetKind()
+	return protocol.CompletionItem{
+		Label:         s.GetName(),
+		Kind:          &kind,
+		Documentation: GetCompletableDocComment(s),
+		Detail:        GetCompletionDetail(s),
+	}
+}
+
+// completionItemForLanguageToken creates a keyword completion item and, for C3
+// tokens that begin with non-identifier prefix characters, attaches an explicit
+// replacement edit for the full token under the cursor.
+//
+// Some clients, including Helix, use their own word-boundary rules when a
+// completion item has only a label. Those rules may treat '@' and '$' as outside
+// the current word, so accepting '@dynamic' after typing '@d' can insert the
+// label after the existing '@'. Supplying a TextEdit for @/$-prefixed tokens
+// makes the intended replacement range unambiguous without changing ordinary
+// identifier keyword completions.
+func completionItemForLanguageToken(label string, kind protocol.CompletionItemKind, symbolInPosition sourcecode.Word) protocol.CompletionItem {
+	item := protocol.CompletionItem{
+		Label: label,
+		Kind:  &kind,
+	}
+
+	typedToken := symbolInPosition.Text()
+	if strings.HasPrefix(typedToken, "@") || strings.HasPrefix(typedToken, "$") || strings.HasPrefix(label, "@") || strings.HasPrefix(label, "$") {
+		item.TextEdit = protocol.TextEdit{
+			NewText: label,
+			Range:   symbolInPosition.TextRange().ToLSP(),
+		}
+	}
+
+	return item
 }
 
 // currentModuleAtPosition finds the module declaration that owns position in
@@ -280,27 +333,29 @@ func (s *Search) BuildCompletionList(
 	unlockDocument := state.LockDocument(doc.URI)
 	defer unlockDocument()
 
+	if doc.SourceCode.PositionIsPastLastLine(ctx.Position) {
+		return []protocol.CompletionItem{}
+	}
+
 	symbolInPosition := doc.SourceCode.SymbolInPosition(
 		ctx.Position.RewindCharacter(),
 		state.GetUnitModulesByDoc(doc.URI),
 	)
 
+	if initializerItems, isInitializerContext := s.buildInitializerCompletionItems(doc, ctx.Position, state); isInitializerContext {
+		return initializerItems
+	}
+
 	// Check if it might be a C3 language keyword
 	keywordKind := protocol.CompletionItemKindKeyword
 	for keyword := range c3.Keywords() {
 		if strings.HasPrefix(keyword, symbolInPosition.Text()) {
-			items = append(items, protocol.CompletionItem{
-				Label: keyword,
-				Kind:  &keywordKind,
-			})
+			items = append(items, completionItemForLanguageToken(keyword, keywordKind, symbolInPosition))
 		}
 	}
 	for attribute := range c3.Attributes() {
 		if strings.HasPrefix(attribute, symbolInPosition.Text()) {
-			items = append(items, protocol.CompletionItem{
-				Label: attribute,
-				Kind:  &keywordKind,
-			})
+			items = append(items, completionItemForLanguageToken(attribute, keywordKind, symbolInPosition))
 		}
 	}
 
@@ -313,9 +368,12 @@ func (s *Search) BuildCompletionList(
 	// Check if module path is being written/exists
 	isCompletingModulePath, possibleModulePath := isCompletingAModulePath(doc, ctx.Position)
 
-	hasExplicitModulePath := option.None[symbols.ModulePath]()
+	moduleCompletionContext := modulePathCompletionContext{
+		modulePath: option.None[symbols.ModulePath](),
+		prefix:     possibleModulePath,
+	}
 	if isCompletingModulePath {
-		hasExplicitModulePath = extractExplicitModulePath(possibleModulePath)
+		moduleCompletionContext = modulePathCompletionContextFromSentence(possibleModulePath)
 	}
 
 	//isCompletingAChain, prevPosition := isCompletingAChain(doc, position)
@@ -405,15 +463,7 @@ func (s *Search) BuildCompletionList(
 			// impossible to access Struct.member as a type.
 			for _, member := range strukt.GetMembers() {
 				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
-					items = append(items, protocol.CompletionItem{
-						Label: member.GetName(),
-						Kind:  &member.Kind,
-
-						// At this moment, struct members cannot receive documentation
-						Documentation: nil,
-
-						Detail: GetCompletionDetail(member),
-					})
+					items = append(items, completionItemForIndexable(member))
 				}
 			}
 
@@ -421,6 +471,19 @@ func (s *Search) BuildCompletionList(
 			// do not suggest its methods, as they cannot be accessed
 			if methodsReadable {
 				items = append(items, s.BuildMethodCompletions(state, strukt.GetFQN(), filterMembers, symbolInPosition)...)
+			}
+
+		case *symbols.Bitstruct:
+			bitstruct := prevIndexable.(*symbols.Bitstruct)
+
+			for _, member := range bitstruct.Members() {
+				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
+					items = append(items, completionItemForIndexable(member))
+				}
+			}
+
+			if methodsReadable {
+				items = append(items, s.BuildMethodCompletions(state, bitstruct.GetFQN(), filterMembers, symbolInPosition)...)
 			}
 
 		case *symbols.Enumerator:
@@ -527,7 +590,7 @@ func (s *Search) BuildCompletionList(
 		// Find all symbols in module
 		params := FindSymbolsParams{
 			docId:              doc.URI,
-			scopedToModulePath: hasExplicitModulePath,
+			scopedToModulePath: moduleCompletionContext.modulePath,
 			position:           option.Some(ctx.Position),
 		}
 		// Search symbols loadable in module located in position
@@ -565,11 +628,12 @@ func (s *Search) BuildCompletionList(
 					Detail:        GetCompletionDetail(storedIdentifier),
 				})
 			} else {
+				completionSymbol := s.refineFoundSymbol(storedIdentifier, doc, state, FindDebugger{depth: 0})
 				items = append(items, protocol.CompletionItem{
-					Label:         storedIdentifier.GetName(),
-					Kind:          cast.ToPtr(storedIdentifier.GetKind()),
-					Documentation: GetCompletableDocComment(storedIdentifier),
-					Detail:        GetCompletionDetail(storedIdentifier),
+					Label:         completionSymbol.GetName(),
+					Kind:          cast.ToPtr(completionSymbol.GetKind()),
+					Documentation: GetCompletableDocComment(completionSymbol),
+					Detail:        GetCompletionDetail(completionSymbol),
 				})
 			}
 		}

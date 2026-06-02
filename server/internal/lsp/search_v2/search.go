@@ -206,6 +206,10 @@ func (s *SearchV2) FindSymbolDeclarationInWorkspace(
 ) option.Option[symbols.Indexable] {
 
 	doc := state.GetDocument(docId)
+	if doc.SourceCode.PositionIsPastLastLine(position) {
+		return option.None[symbols.Indexable]()
+	}
+
 	searchParams := search_params.BuildSearchBySymbolUnderCursor(
 		doc,
 		*state.GetUnitModulesByDoc(doc.URI),
@@ -214,6 +218,13 @@ func (s *SearchV2) FindSymbolDeclarationInWorkspace(
 
 	if c3.IsLanguageKeyword(searchParams.Symbol()) {
 		return option.None[symbols.Indexable]()
+	}
+
+	// Module-qualified lookups still depend on Search v1's stricter module
+	// traversal, including relative current-submodule resolution. Keep that
+	// behavior while SearchV2 only owns simple symbols and access paths.
+	if searchParams.LimitsSearchInModule() {
+		return s.fallback.FindSymbolDeclarationInWorkspace(docId, position, state)
 	}
 
 	// Check if this is an access path (foo.bar.baz)
@@ -231,6 +242,17 @@ func (s *SearchV2) FindSymbolDeclarationInWorkspace(
 		return option.Some(result.Get())
 	}
 	return option.None[symbols.Indexable]()
+}
+
+// FindReferencesInWorkspace delegates reference search to the stable v1
+// implementation until SearchV2 owns a persistent usage index.
+func (s *SearchV2) FindReferencesInWorkspace(
+	docId string,
+	position symbols.Position,
+	includeDeclaration bool,
+	state *project_state.ProjectState,
+) []search.ReferenceLocation {
+	return s.fallback.FindReferencesInWorkspace(docId, position, includeDeclaration, state)
 }
 
 // BuildCompletionList delegates to the old search implementation for now

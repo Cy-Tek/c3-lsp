@@ -54,6 +54,43 @@ func Test_SourceCode_SymbolInPosition_finds_symbol(t *testing.T) {
 	}
 }
 
+func Test_SourceCode_PositionIsPastLastLine(t *testing.T) {
+	source := NewSourceCode("module app;\nfn void main() {}\n")
+
+	assert.False(t, source.PositionIsPastLastLine(symbols.NewPosition(0, 0)))
+	assert.False(t, source.PositionIsPastLastLine(symbols.NewPosition(2, 0)))
+	assert.True(t, source.PositionIsPastLastLine(symbols.NewPosition(3, 0)))
+}
+
+func Test_SourceCode_SymbolInPosition_returns_empty_word_past_end_of_file(t *testing.T) {
+	unitModule := symbols_table.UnitModules{}
+	source := NewSourceCode("module app;\nfn void main() {}\n")
+
+	result := source.SymbolInPosition(symbols.NewPosition(200, 80), &unitModule)
+
+	assert.Equal(t, "", result.Text())
+}
+
+func Test_SourceCode_RewindBeforePreviousParenthesis_is_safe_past_end_of_file(t *testing.T) {
+	source := NewSourceCode("module app;\nfn void main()\n{\n}\n")
+
+	result := source.RewindBeforePreviousParenthesis(symbols.NewPosition(200, 80))
+
+	assert.True(t, result.IsNone())
+}
+
+func Test_SourceCode_IdentifierTokens_skipsTriviaAndUsesLSPPositions(t *testing.T) {
+	source := NewSourceCode("éé value // hidden\n\"other\" final")
+
+	tokens := source.IdentifierTokens()
+
+	assert.Equal(t, []IdentifierToken{
+		{Text: "éé", Range: symbols.NewRange(0, 0, 0, 2)},
+		{Text: "value", Range: symbols.NewRange(0, 3, 0, 8)},
+		{Text: "final", Range: symbols.NewRange(1, 8, 1, 13)},
+	}, tokens)
+}
+
 func Test_SourceCode_SymbolInPosition_finds_simple_symbol_trap_with_parenthesis(t *testing.T) {
 	text := "something(value);"
 	unitModule := symbols_table.UnitModules{}
@@ -335,6 +372,13 @@ func Test_SourceCode_SymbolInPosition_cursor_after_symbol(t *testing.T) {
 		if assert.Equal(t, 1, len(result.parentAccessPath)) {
 			assert.Equal(t, "p", result.parentAccessPath[0].Text())
 		}
+	})
+
+	t.Run("cursor past end of final line clamps to previous symbol", func(t *testing.T) {
+		sc := NewSourceCode("int emu")
+		result := sc.SymbolInPosition(symbols.NewPosition(0, 200), &unitModule)
+
+		assert.Equal(t, "emu", result.Text())
 	})
 }
 

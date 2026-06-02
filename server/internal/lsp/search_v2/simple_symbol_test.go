@@ -7,6 +7,7 @@ import (
 	"github.com/pherrymason/c3-lsp/pkg/c3"
 	idx "github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Helper to search for a symbol under cursor using FindSimpleSymbol
@@ -48,6 +49,34 @@ func TestFindSimpleSymbol_Keywords(t *testing.T) {
 			assert.True(t, c3.IsLanguageKeyword(keyword), "Should be a keyword")
 		})
 	}
+}
+
+func TestFindSymbolDeclarationInWorkspace_resolves_current_submodule_path_without_import(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchV2WithoutLog()
+
+	state.RegisterDoc(
+		"sdl3.c3",
+		`module hello_world::sdl3;
+
+		fn void init() {}`,
+	)
+	state.RegisterDoc(
+		"app.c3",
+		`module hello_world;
+
+		fn void main() {
+			sdl3::init();
+		}`,
+	)
+
+	symbol := search.FindSymbolDeclarationInWorkspace("app.c3", buildPosition(4, 10), &state.State)
+
+	require.True(t, symbol.IsSome(), "Symbol should be found")
+	resolved := symbol.Get()
+	assert.Equal(t, "init", resolved.GetName())
+	assert.Equal(t, "hello_world::sdl3", resolved.GetModuleString())
+	assert.Equal(t, "sdl3.c3", resolved.GetDocumentURI())
 }
 
 func TestFindSimpleSymbol_Variables(t *testing.T) {

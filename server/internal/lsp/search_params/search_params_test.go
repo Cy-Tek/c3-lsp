@@ -38,6 +38,18 @@ func TestSearchParams_BuildSearchBySymbolUnderCursor_finds_symbol_at_cursor_posi
 	assert.Equal(t, false, sp.word.HasModulePath())
 }
 
+func TestSearchParams_BuildSearchBySymbolUnderCursor_is_safe_past_end_of_file(t *testing.T) {
+	sourceCode := "module system;\nfn void main() {}\n"
+	doc := d.NewDocument("filename", sourceCode)
+	parsedModules := symbols_table.NewParsedModules(&doc.URI)
+	parsedModules.RegisterModule(idx.NewModule("system", doc.URI, idx.NewRange(0, 0, 0, 0), idx.NewRange(0, 0, 1, 16)))
+
+	sp := BuildSearchBySymbolUnderCursor(&doc, parsedModules, idx.Position{Line: 200, Character: 80})
+
+	assert.Equal(t, "", sp.Symbol())
+	assert.Equal(t, option.Some("filename"), sp.limitToDocId)
+}
+
 func TestSearchParams_BuildSearchBySymbolUnderCursor_finds_all_parent_symbols(t *testing.T) {
 	sourceCode := `// This blank line is intended.
 system.cpu.init();`

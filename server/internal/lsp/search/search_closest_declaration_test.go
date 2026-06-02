@@ -12,6 +12,7 @@ import (
 
 	idx "github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func readC3File(filePath string) string {
@@ -22,6 +23,69 @@ func readC3File(filePath string) string {
 
 	// Convierte el slice de bytes a un string
 	return string(contentBytes)
+}
+
+func TestFindSymbolDeclarationInWorkspace_initializer_bitstruct_member(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	source, position := parseBodyWithCursor(`module app;
+
+bitstruct WindowFlags : ulong
+{
+	bool borderless : 4;
+	bool resizable : 5;
+}
+
+fn void main()
+{
+	WindowFlags flags = { .bor|||derless };
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "bitstruct initializer member should resolve")
+	member, ok := symbolOption.Get().(*idx.StructMember)
+	require.True(t, ok, "expected bitstruct member, got %T", symbolOption.Get())
+	assert.Equal(t, "borderless", member.GetName())
+	assert.Equal(t, findRange(source, "borderless"), member.GetIdRange())
+}
+
+func TestFindSymbolDeclarationInWorkspace_foreach_pointer_item_from_generic_alias_member(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+struct List
+{
+	Type* entries;
+}`,
+	)
+
+	source, position := parseBodyWithCursor(`module app;
+import std::collections::list;
+
+typedef ColorBuffer = List{uint};
+
+fn void ColorBuffer.clear_color(&self, uint color) {
+	foreach (&pixel : self.entries) {
+		*pi|||xel = color;
+	}
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "foreach item should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected foreach item variable, got %T", symbolOption.Get())
+	assert.Equal(t, "pixel", variable.GetName())
+	assert.Equal(t, "uint*", variable.GetType().String())
+	assert.Equal(t, idx.NewRange(6, 11, 6, 16), variable.GetIdRange())
 }
 
 /*

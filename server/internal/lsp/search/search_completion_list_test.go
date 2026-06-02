@@ -56,6 +56,28 @@ func CompleteAtCursor(body string) []protocol.CompletionItem {
 		&state.state)
 }
 
+func TestBuildCompletionList_is_safe_past_end_of_file(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"app.c3",
+		`module app;
+fn void main()
+{
+}`,
+	)
+
+	completionList := search.BuildCompletionList(
+		context.CursorContext{
+			Position: symbols.Position{Line: 200, Character: 80},
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	)
+
+	assert.Empty(t, completionList)
+}
+
 // completionLabelsByKind groups completion item kinds by label so tests can
 // assert duplicate labels from different scopes without losing kind detail.
 func completionLabelsByKind(completionList []protocol.CompletionItem) map[string][]protocol.CompletionItemKind {
@@ -238,6 +260,11 @@ func Test_extractModulePath(t *testing.T) {
 			input:    "aModule::A",
 			expected: option.Some[symbols.ModulePath](symbols.NewModulePathFromString("aModule")),
 		},
+		{
+			name:     "Writing a nested module path uses last separator",
+			input:    "std::io::epr",
+			expected: option.Some[symbols.ModulePath](symbols.NewModulePathFromString("std::io")),
+		},
 	}
 
 	for _, tt := range cases {
@@ -251,6 +278,14 @@ func Test_extractModulePath(t *testing.T) {
 			)
 		})
 	}
+}
+
+func Test_modulePathCompletionContextFromSentence(t *testing.T) {
+	context := modulePathCompletionContextFromSentence("std::io::epr")
+
+	require.True(t, context.modulePath.IsSome())
+	assert.Equal(t, symbols.NewModulePathFromString("std::io"), context.modulePath.Get())
+	assert.Equal(t, "epr", context.prefix)
 }
 
 func TestBuildCompletionList_should_return_nil_when_cursor_is_in_literal(t *testing.T) {
@@ -391,6 +426,47 @@ func TestBuildCompletionList_suggests_C3_attributes(t *testing.T) {
 	assert.Contains(t, labels["@cname"], protocol.CompletionItemKindKeyword)
 }
 
+func TestBuildCompletionList_replaces_full_prefixed_language_token(t *testing.T) {
+	cases := []struct {
+		name          string
+		input         string
+		label         string
+		expectedRange protocol.Range
+	}{
+		{
+			name:          "at-prefixed attributes include the typed at sign",
+			input:         `@d|||`,
+			label:         "@dynamic",
+			expectedRange: protocol_utils.NewLSPRange(0, 0, 0, 2),
+		},
+		{
+			name:          "dollar-prefixed keywords include the typed dollar sign",
+			input:         `$Ty|||`,
+			label:         "$Typeof",
+			expectedRange: protocol_utils.NewLSPRange(0, 0, 0, 3),
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			completionList := CompleteAtCursor(tt.input)
+			for _, item := range completionList {
+				if item.Label != tt.label {
+					continue
+				}
+
+				textEdit, ok := item.TextEdit.(protocol.TextEdit)
+				require.True(t, ok, "expected %q to provide an explicit text edit", tt.label)
+				assert.Equal(t, tt.label, textEdit.NewText)
+				assert.Equal(t, tt.expectedRange, textEdit.Range)
+				return
+			}
+
+			require.Failf(t, "missing completion", "expected completion %q", tt.label)
+		})
+	}
+}
+
 func TestBuildCompletionList_suggests_at_named_macros_with_at_prefix(t *testing.T) {
 	completionList := CompleteAtCursor(`
 macro @test() {}
@@ -403,6 +479,223 @@ fn void main() {
 
 	assert.Contains(t, labels, "@test")
 	assert.Contains(t, labels["@test"], protocol.CompletionItemKindFunction)
+}
+
+func TestBuildCompletionList_lists_current_method_self_once(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	currentSource, position := parseBodyWithCursor(`
+module app;
+
+struct HitRecord {}
+struct HittableList {}
+struct Ray {}
+struct Vec3 {}
+struct Sphere {}
+struct Allocator {}
+
+fn void HitRecord.set_face_normal(&self, Ray r, Vec3 outward_normal) @inline
+{
+	self.front_facing = true;
+}
+
+fn void HittableList.init(&self, Allocator alloc)
+{
+	self.items.init(alloc);
+}
+
+fn void HittableList.free(&self)
+{
+	self.items.free();
+}
+
+fn void HittableList.push(&self, Sphere item) @inline
+{
+	sel|||
+}
+
+fn bool HittableList.hit(
+	&self,
+	Ray r,
+	Interval ray_t,
+	HitRecord* record
+) @inline
+{
+	bool hit_anything     = false;
+	double closest_so_far = ray_t.max;
+
+	foreach (&object : self.items)
+	{
+		HitRecord new_rec;
+		if (!object.hit(r, { ray_t.min, closest_so_far }, &new_rec)) continue;
+
+		hit_anything = true;
+		closest_so_far = new_rec.t;
+		*record = new_rec;
+	}
+
+	return hit_anything;
+}`)
+	state.registerDoc("hittable.c3", currentSource)
+	state.registerDoc(
+		"other_same_module.c3",
+		`module app;
+
+struct Other {}
+
+fn void Other.noise(&self)
+{
+	// Keep this function range overlapping the cursor line in hittable.c3.
+	int a00 = 0;
+	int a01 = 1;
+	int a02 = 2;
+	int a03 = 3;
+	int a04 = 4;
+	int a05 = 5;
+	int a06 = 6;
+	int a07 = 7;
+	int a08 = 8;
+	int a09 = 9;
+	int a10 = 10;
+	int a11 = 11;
+	int a12 = 12;
+	int a13 = 13;
+	int a14 = 14;
+	int a15 = 15;
+	int a16 = 16;
+	int a17 = 17;
+	int a18 = 18;
+	int a19 = 19;
+	int a20 = 20;
+	int a21 = 21;
+	int a22 = 22;
+	int a23 = 23;
+	int a24 = 24;
+	int a25 = 25;
+	int a26 = 26;
+	int a27 = 27;
+	int a28 = 28;
+	int a29 = 29;
+	int a30 = 30;
+	int a31 = 31;
+	int a32 = 32;
+	int a33 = 33;
+	int a34 = 34;
+	int a35 = 35;
+	int a36 = 36;
+	int a37 = 37;
+	int a38 = 38;
+	int a39 = 39;
+	int a40 = 40;
+}`)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "hittable.c3",
+		},
+		&state.state,
+	))
+
+	selfCount := 0
+	for _, item := range completionList {
+		if item.Label == "self" {
+			selfCount++
+			require.NotNil(t, item.Kind)
+			assert.Equal(t, protocol.CompletionItemKindVariable, *item.Kind)
+		}
+	}
+
+	assert.Equal(t, 1, selfCount, "expected only the current method receiver in completion list, got: %v", completionList)
+}
+
+func TestBuildCompletionList_foreach_item_from_generic_typedef_has_resolved_type(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+struct List
+{
+	Type* entries;
+}`,
+	)
+
+	source, position := parseBodyWithCursor(`module app;
+import std::collections::list;
+
+typedef ColorBuffer = List{uint};
+
+fn void ColorBuffer.clear_color(&self, uint color) {
+	foreach (&pixel : self.entries) {
+		pix|||
+	}
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	for _, item := range completionList {
+		if item.Label != "pixel" {
+			continue
+		}
+
+		require.NotNil(t, item.Detail)
+		assert.Equal(t, "uint*", *item.Detail)
+		return
+	}
+
+	require.Failf(t, "missing foreach item completion", "expected pixel in %v", completionList)
+}
+
+func TestBuildCompletionList_foreach_item_dot_completion_uses_resolved_type(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+struct List
+{
+	Type* entries;
+}`,
+	)
+
+	source, position := parseBodyWithCursor(`module app;
+import std::collections::list;
+
+struct Pixel
+{
+	uint value;
+}
+
+typedef ColorBuffer = List{Pixel};
+
+fn void ColorBuffer.clear_color(&self, uint color) {
+	foreach (&pixel : self.entries) {
+		pixel.|||
+	}
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "value")
+	assertCompletionKind(t, completionList, "value", protocol.CompletionItemKindField)
 }
 
 func TestBuildCompletionList(t *testing.T) {
@@ -1228,6 +1521,25 @@ func TestBuildCompletionList_faults(t *testing.T) {
 				assert.Equal(t, tt.expected, completionList)
 			})
 		}
+	})
+
+	t.Run("does not suggest anonymous faultdef containers as blank labels", func(t *testing.T) {
+		completionList := filterOutKeywordSuggestions(CompleteAtCursor(`
+module io;
+
+faultdef APP_GL_ATTRIBUTE_SET_FAILED, APP_WINDOW_CREATE_FAILED;
+
+fn void main()
+{
+	io::|||
+}`))
+		labels := completionLabelsByKind(completionList)
+
+		assert.NotContains(t, labels, "", "anonymous faultdef containers should not surface as blank completion labels")
+		assert.Contains(t, labels, "APP_GL_ATTRIBUTE_SET_FAILED")
+		assert.Contains(t, labels["APP_GL_ATTRIBUTE_SET_FAILED"], protocol.CompletionItemKindEnumMember)
+		assert.Contains(t, labels, "APP_WINDOW_CREATE_FAILED")
+		assert.Contains(t, labels["APP_WINDOW_CREATE_FAILED"], protocol.CompletionItemKindEnumMember)
 	})
 }
 
@@ -2245,6 +2557,31 @@ func CreateCompletionItemWithDoc(label string, kind protocol.CompletionItemKind,
 	return protocol.CompletionItem{Label: label, Kind: &kind, Detail: &detail, Documentation: asMarkdown(doc)}
 }
 
+func assertCompletionLabels(t *testing.T, completionList []protocol.CompletionItem, labels ...string) {
+	t.Helper()
+
+	found := map[string]bool{}
+	for _, item := range completionList {
+		found[item.Label] = true
+	}
+	for _, label := range labels {
+		assert.True(t, found[label], "expected completion %q in %v", label, completionList)
+	}
+}
+
+func assertCompletionKind(t *testing.T, completionList []protocol.CompletionItem, label string, kind protocol.CompletionItemKind) {
+	t.Helper()
+
+	for _, item := range completionList {
+		if item.Label == label {
+			require.NotNil(t, item.Kind)
+			assert.Equal(t, kind, *item.Kind)
+			return
+		}
+	}
+	t.Fatalf("completion %q was not found in %v", label, completionList)
+}
+
 func TestBuildCompletionList_should_resolve_(t *testing.T) {
 	state := NewTestState()
 	state.registerDoc(
@@ -2333,6 +2670,39 @@ func TestBuildCompletionList_cross_module_enum_plain_symbol(t *testing.T) {
 	assert.True(t, found, "Expected 'Foo' enum from imported module in completion list, got: %v", completionList)
 }
 
+func TestBuildCompletionList_does_not_inline_enum_values_from_unimported_child_module(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc(
+		"flags.c3",
+		`module app::flags;
+
+		enum WindowMode : int {
+			BORDERLESS,
+			RESIZABLE,
+		}`)
+
+	state.registerDoc(
+		"app.c3",
+		`module app;
+
+		fn void test() {
+			BORD
+		}`)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: buildPosition(4, 8),
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	for _, item := range completionList {
+		assert.NotEqual(t, "BORDERLESS", item.Label, "enum values from child modules require the parent enum/module path")
+	}
+}
+
 func TestBuildCompletionList_cross_module_enum_with_module_path(t *testing.T) {
 	// Test: typing "my::Fo" should suggest "Foo" from my module.
 	state := NewTestState()
@@ -2418,6 +2788,163 @@ func TestBuildCompletionList_cross_module_enum_dot_completion(t *testing.T) {
 	}
 }
 
+func TestBuildCompletionList_imported_generic_struct_field_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	appSource, position := parseBodyWithCursor(
+		`module app;
+		import std::collections::list;
+
+		struct Sphere {}
+		struct HittableList
+		{
+			List{Sphere} items;
+		}
+
+		fn void HittableList.add(HittableList* self)
+		{
+			self.items.|||
+		}`,
+	)
+	state.registerDoc("app.c3", appSource)
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+		struct List
+		{
+			Type *entries;
+		}
+
+		fn void List.push(&self, Type element) {}
+		fn sz List.len(&self) {}`,
+	)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "List.push", "expected imported generic List methods, got: %v", completionList)
+	assert.Contains(t, labels, "List.len", "expected imported generic List methods, got: %v", completionList)
+}
+
+func TestBuildCompletionList_imported_generic_struct_field_methods_with_self_shorthand(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	appSource, position := parseBodyWithCursor(
+		`module app;
+		import std::collections::list;
+
+		struct Sphere {}
+		struct HittableList
+		{
+			List{Sphere} items;
+		}
+
+		fn void HittableList.add(&self)
+		{
+			self.items.|||
+		}`,
+	)
+	state.registerDoc("app.c3", appSource)
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+		struct List
+		{
+			Type *entries;
+		}
+
+		fn void List.push(&self, Type element) {}
+		fn sz List.len(&self) {}`,
+	)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "List.push", "expected imported generic List methods, got: %v", completionList)
+	assert.Contains(t, labels, "List.len", "expected imported generic List methods, got: %v", completionList)
+}
+
+func TestBuildCompletionList_stdlib_generic_struct_field_methods_from_cache(t *testing.T) {
+	version := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+	cacheFile, err := stdlib.GetStdlibCacheFile(version)
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(cacheFile))
+	t.Cleanup(func() { _ = os.Remove(cacheFile) })
+
+	libRoot := t.TempDir()
+	listDir := filepath.Join(libRoot, "std", "collections", "list")
+	require.NoError(t, os.MkdirAll(listDir, 0755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(listDir, "list.c3"),
+		[]byte(`module std::collections::list <Type>;
+
+		struct List
+		{
+			Type *entries;
+		}
+
+		fn void List.push(&self, Type element) {}
+		fn sz List.len(&self) {}`),
+		0644,
+	))
+
+	assertListMethodCompletions := func(t *testing.T) {
+		t.Helper()
+
+		state := NewTestState()
+		state.state.SetLanguageVersion(version, libRoot)
+		search := NewSearchWithoutLog()
+
+		appSource, position := parseBodyWithCursor(
+			`module app;
+			import std::collections::list;
+
+			struct Sphere {}
+			struct HittableList
+			{
+				List{Sphere} items;
+			}
+
+			fn void HittableList.add(&self)
+			{
+				self.items.|||
+			}`,
+		)
+		state.registerDoc("app.c3", appSource)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+		labels := completionLabelsByKind(completionList)
+
+		assert.Contains(t, labels, "List.push", "expected stdlib List methods, got: %v", completionList)
+		assert.Contains(t, labels, "List.len", "expected stdlib List methods, got: %v", completionList)
+	}
+
+	t.Run("source build", assertListMethodCompletions)
+	t.Run("cache load", assertListMethodCompletions)
+}
+
 func TestBuildCompletionList_cross_module_functions_with_module_path(t *testing.T) {
 	// Typing "math::" in a module that imports math (which has only functions).
 	state := NewTestState()
@@ -2471,6 +2998,220 @@ func TestBuildCompletionList_cross_module_functions_with_module_path(t *testing.
 	assert.True(t, foundMin, "Expected 'min' in completion list, got: %v", completionList)
 	assert.True(t, foundMax, "Expected 'max' in completion list, got: %v", completionList)
 	assert.True(t, foundType, "Expected 'Type' in completion list, got: %v", completionList)
+}
+
+// buildSDLModulePathCompletionFixture registers an SDL-shaped module graph
+// where a module has both direct declarations and child modules. This mirrors
+// the dogfooding case that regressed: explicit `sdl3::` completion must show
+// exact-module members such as `quit` and `Event` without losing child module
+// suggestions such as `sdl3::event_type`.
+func buildSDLModulePathCompletionFixture(t *testing.T, appBody string) ([]protocol.CompletionItem, map[string][]protocol.CompletionItemKind) {
+	t.Helper()
+
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module sdl3;
+
+		struct Event {}
+		fn void quit() {}
+		fn void poll_event(Event* event) {}`,
+	)
+	state.registerDoc(
+		"event_type.c3",
+		`module sdl3::event_type;
+
+		enum EventType : int {
+			QUIT,
+		}`,
+	)
+	state.registerDoc(
+		"window_flags.c3",
+		`module sdl3::window_flags;
+
+		bitstruct WindowFlags : ulong {
+			bool borderless : 4;
+		}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(appBody)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	return completionList, completionLabelsByKind(completionList)
+}
+
+func TestBuildCompletionList_module_path_includes_exact_members_and_child_modules(t *testing.T) {
+	completionList, labels := buildSDLModulePathCompletionFixture(t, `module app;
+	import sdl3;
+
+	fn void main() {
+		sdl3::|||
+	}`)
+
+	assert.Contains(t, labels, "quit", "expected exact module function, got: %v", completionList)
+	assert.Contains(t, labels["quit"], protocol.CompletionItemKindFunction)
+	assert.Contains(t, labels, "Event", "expected exact module struct, got: %v", completionList)
+	assert.Contains(t, labels["Event"], protocol.CompletionItemKindStruct)
+	assert.Contains(t, labels, "sdl3::event_type", "expected child module, got: %v", completionList)
+	assert.Contains(t, labels["sdl3::event_type"], protocol.CompletionItemKindModule)
+	assert.Contains(t, labels, "sdl3::window_flags", "expected child module, got: %v", completionList)
+	assert.Contains(t, labels["sdl3::window_flags"], protocol.CompletionItemKindModule)
+}
+
+func TestBuildCompletionList_module_path_prefix_filters_exact_members(t *testing.T) {
+	completionList, labels := buildSDLModulePathCompletionFixture(t, `module app;
+	import sdl3;
+
+	fn void main() {
+		sdl3::q|||
+	}`)
+
+	assert.Contains(t, labels, "quit", "expected exact module function, got: %v", completionList)
+	assert.Contains(t, labels["quit"], protocol.CompletionItemKindFunction)
+	assert.NotContains(t, labels, "sdl3::event_type")
+}
+
+func TestBuildCompletionList_module_path_uppercase_prefix_keeps_exact_struct(t *testing.T) {
+	completionList, labels := buildSDLModulePathCompletionFixture(t, `module app;
+	import sdl3;
+
+	fn void main() {
+		sdl3::E|||
+	}`)
+
+	assert.Contains(t, labels, "Event", "expected exact module struct, got: %v", completionList)
+	assert.Contains(t, labels["Event"], protocol.CompletionItemKindStruct)
+	assert.NotContains(t, labels, "sdl3::event_type")
+}
+
+func TestBuildCompletionList_nested_module_path_uses_last_separator(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"std.c3",
+		`module std;
+
+		fn void wrong_parent_function() {}`,
+	)
+	state.registerDoc(
+		"io.c3",
+		`module std::io;
+
+		fn void eprintfn(String format, args...) {}
+		struct OutStream {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+	import std::io;
+
+	fn void main() {
+		std::io::epr|||
+	}`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "eprintfn", "expected nested module member, got: %v", completionList)
+	assert.Contains(t, labels["eprintfn"], protocol.CompletionItemKindFunction)
+	assert.NotContains(t, labels, "wrong_parent_function")
+}
+
+func TestBuildCompletionList_import_suffix_requires_module_boundary(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module foo::sdl3;
+
+		fn void quit() {}`,
+	)
+	state.registerDoc(
+		"mysdl3.c3",
+		`module mysdl3;
+
+		fn void wrong_suffix_match() {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+	import foo::sdl3;
+	import mysdl3;
+
+	fn void main() {
+		sdl3::w|||
+	}`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.NotContains(t, labels, "wrong_suffix_match")
+}
+
+func TestBuildCompletionList_namespace_only_parent_keeps_child_modules_only(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list;
+
+		struct List {}`,
+	)
+	state.registerDoc(
+		"map.c3",
+		`module std::collections::map;
+
+		struct Map {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+	import std::collections::list;
+
+	fn void main() {
+		std::collections::|||
+	}`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "std::collections::list", "expected child module, got: %v", completionList)
+	assert.Contains(t, labels["std::collections::list"], protocol.CompletionItemKindModule)
+	assert.Contains(t, labels, "std::collections::map", "expected child module, got: %v", completionList)
+	assert.Contains(t, labels["std::collections::map"], protocol.CompletionItemKindModule)
+	assert.NotContains(t, labels, "List")
+	assert.NotContains(t, labels, "Map")
 }
 
 func TestBuildCompletionList_module_path_excludes_current_scope_symbols(t *testing.T) {
@@ -2811,6 +3552,189 @@ func TestBuildCompletionList_struct_bare_dot_suggest_all_its_members(t *testing.
 	for name, found := range expectedNames {
 		assert.True(t, found, "Expected value '%s' in completion list, got: %v", name, completionList)
 	}
+}
+
+func TestBuildCompletionList_initializer_bitstruct_lhs_suggests_members(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+bitstruct WindowFlags : ulong
+{
+	bool fullscreen : 0;
+	bool borderless : 4;
+	bool resizable : 5;
+}
+
+fn void main()
+{
+	WindowFlags flags = { .||| };
+}`))
+
+	assertCompletionLabels(t, completionList, "borderless", "fullscreen", "resizable")
+	assertCompletionKind(t, completionList, "borderless", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_struct_lhs_suggests_members(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct HitRecord
+{
+	bool front_facing;
+	Vec3 normal;
+}
+
+struct Vec3
+{
+	double x;
+	double y;
+	double z;
+}
+
+fn void main()
+{
+	HitRecord rec = { .||| };
+}`))
+
+	assertCompletionLabels(t, completionList, "front_facing", "normal")
+	assertCompletionKind(t, completionList, "front_facing", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_struct_prefix_replaces_only_identifier(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct HitRecord
+{
+	bool front_facing;
+	Vec3 normal;
+}
+
+fn void main()
+{
+	HitRecord rec = { .front||| };
+}`))
+
+	require.Len(t, completionList, 1)
+	assert.Equal(t, "front_facing", completionList[0].Label)
+	textEdit, ok := completionList[0].TextEdit.(protocol.TextEdit)
+	require.True(t, ok, "initializer field completions should replace the typed field prefix")
+	assert.Equal(t, "front_facing", textEdit.NewText)
+	assert.Equal(t, protocol_utils.NewLSPRange(10, 20, 10, 25), textEdit.Range)
+}
+
+func TestBuildCompletionList_initializer_struct_zero_match_does_not_fall_back_to_scope(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct HitRecord
+{
+	bool front_facing;
+	Vec3 normal;
+}
+
+fn void main()
+{
+	HitRecord rec = { .ma||| };
+}`))
+
+	assert.Empty(t, completionList)
+}
+
+func TestBuildCompletionList_initializer_probe_does_not_capture_regular_access_path(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct HitRecord
+{
+	bool front_facing;
+	Vec3 normal;
+}
+
+fn void main()
+{
+	HitRecord rec;
+	rec.|||
+}`))
+
+	assertCompletionLabels(t, completionList, "front_facing", "normal")
+	assertCompletionKind(t, completionList, "front_facing", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_const_struct_lhs_suggests_members(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct HitRecord
+{
+	bool front_facing;
+	int depth;
+}
+
+fn void main()
+{
+	const HitRecord rec = { .||| };
+}`))
+
+	assertCompletionLabels(t, completionList, "depth", "front_facing")
+	assertCompletionKind(t, completionList, "front_facing", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_bitstruct_call_argument_suggests_members(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+bitstruct WindowFlags : ulong
+{
+	bool fullscreen : 0;
+	bool borderless : 4;
+	bool resizable : 5;
+}
+
+fn void create_window(String title, int width, int height, WindowFlags flags)
+{
+}
+
+fn void main()
+{
+	create_window("Graphics Programming from Scratch", 800, 600, { .||| });
+}`))
+
+	assertCompletionLabels(t, completionList, "borderless", "fullscreen", "resizable")
+	assertCompletionKind(t, completionList, "borderless", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_bitstruct_imported_call_argument_suggests_members(t *testing.T) {
+	appSource, position := parseBodyWithCursor(`module app;
+import sdl3;
+
+fn void main()
+{
+	sdl3::create_window("Graphics Programming from Scratch", 800, 600, { .||| });
+}`)
+
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"sdl3.c3",
+		`module sdl3;
+
+bitstruct WindowFlags : ulong
+{
+	bool fullscreen : 0;
+	bool borderless : 4;
+	bool resizable : 5;
+}
+
+fn void create_window(String title, int width, int height, WindowFlags flags)
+{
+}`,
+	)
+	state.registerDoc("app.c3", appSource)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "borderless", "fullscreen", "resizable")
+	assertCompletionKind(t, completionList, "borderless", protocol.CompletionItemKindField)
 }
 
 func TestBuildCompletionList_struct_bare_dot_cross_module(t *testing.T) {

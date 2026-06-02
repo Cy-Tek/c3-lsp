@@ -60,6 +60,61 @@ func (t Type) GetGenericArguments() []Type {
 	return t.genericArguments
 }
 
+// WithAdditionalPointers returns a copy of t with extra pointer indirection.
+//
+// This is used when a syntactic context, such as a foreach `&item` binder,
+// derives a reference to an existing semantic type without changing the
+// underlying base type, module, generic arguments, or collection flags.
+func (t Type) WithAdditionalPointers(count int) Type {
+	t.pointer += count
+	if t.pointer < 0 {
+		t.pointer = 0
+	}
+
+	return t
+}
+
+// WithDerivedShapeFrom returns a copy of t with the pointer, optional, and
+// collection modifiers from template layered onto it.
+//
+// Generic substitution uses this when replacing a module generic parameter such
+// as `Type*` with a concrete argument such as `uint`: the concrete type supplies
+// the base name and module, while the generic placeholder still contributes the
+// pointer or collection shape present at the use site.
+func (t Type) WithDerivedShapeFrom(template Type) Type {
+	t.pointer += template.pointer
+	if template.optional {
+		t.optional = true
+	}
+	if template.isCollection {
+		t.isCollection = true
+		t.collectionSize = template.collectionSize
+	}
+
+	return t
+}
+
+// CollectionElementType returns the best-known item type produced when
+// iterating over a value of type t.
+//
+// Generic containers use their first generic argument as the element type.
+// Native collection syntax such as `uint[]` keeps the same base type while
+// removing the collection marker. Pointer-like collection expressions keep their
+// pointer shape because the pointed-to element type is already represented by
+// the type itself in the current symbol model.
+func (t Type) CollectionElementType() Type {
+	if t.HasGenericArguments() {
+		return t.GetGenericArgument(0)
+	}
+
+	if t.isCollection {
+		t.isCollection = false
+		t.collectionSize = option.None[int]()
+	}
+
+	return t
+}
+
 func (t Type) GetFullQualifiedName() string {
 	if t.baseTypeLanguage {
 		return t.name

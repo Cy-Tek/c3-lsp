@@ -6,7 +6,9 @@ import (
 	"github.com/pherrymason/c3-lsp/internal/lsp/search_params"
 	idx "github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tliron/commonlog"
+	protocol "github.com/tliron/glsp/protocol_3_16"
 )
 
 func TestProjectState_findClosestSymbolDeclaration_should_find_module(t *testing.T) {
@@ -43,6 +45,80 @@ func TestProjectState_findClosestSymbolDeclaration_should_find_module(t *testing
 	assert.True(t, ok, "Unexpected symbol resolved.")
 	assert.Equal(t, "other", module.GetName())
 
+}
+
+func TestProjectState_findClosestSymbolDeclaration_resolves_current_submodule_path_without_import(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module hello_world::sdl3;
+
+		fn void init() {}`,
+	)
+	state.registerDoc(
+		"app.c3",
+		`module hello_world;
+
+		fn void main() {
+			sdl3::init();
+		}`,
+	)
+
+	doc := state.GetDoc("app.c3")
+	position := buildPosition(4, 10) // Cursor at `sdl3::i|nit();`
+	searchParams := search_params.BuildSearchBySymbolUnderCursor(&doc, *state.state.GetUnitModulesByDoc(doc.URI), position)
+
+	symbolOption := search.findClosestSymbolDeclaration(searchParams, &state.state, debugger)
+
+	require.False(t, symbolOption.IsNone(), "Symbol not found")
+	symbol := symbolOption.Get()
+	assert.Equal(t, "init", symbol.GetName())
+	assert.Equal(t, "hello_world::sdl3", symbol.GetModuleString())
+	assert.Equal(t, "sdl3.c3", symbol.GetDocumentURI())
+}
+
+func TestProjectState_FindHoverInformation_resolves_current_submodule_path_without_import(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module hello_world::sdl3;
+
+		<*
+		 Initializes SDL.
+		 *>
+		fn void init() {}`,
+	)
+	state.registerDoc(
+		"app.c3",
+		`module hello_world;
+
+		fn void main() {
+			sdl3::init();
+		}`,
+	)
+
+	params := protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "app.c3"},
+			Position: protocol.Position{
+				Line:      3,
+				Character: 10,
+			},
+		},
+		WorkDoneProgressParams: protocol.WorkDoneProgressParams{},
+	}
+
+	hover := search.FindHoverInformation("app.c3", &params, &state.state)
+
+	require.False(t, hover.IsNone(), "Hover should be found")
+	assert.Equal(t, protocol.MarkupContent{
+		Kind:  protocol.MarkupKindMarkdown,
+		Value: "fn void init()",
+	}, hover.Get().Contents)
 }
 
 func TestProjectState_findClosestSymbolDeclaration_in_same_or_submodules(t *testing.T) {

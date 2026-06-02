@@ -26,9 +26,34 @@ func NewSourceCode(text string) SourceCode {
 
 var symbolPattern = regexp.MustCompile(`^[\$@a-zA-Z0-9_]+$`)
 
+// PositionIsPastLastLine reports whether position points to a line that does
+// not exist in the source text. LSP clients may transiently send such positions
+// after viewport movement near EOF; callers should treat them as empty cursor
+// locations rather than clamping to the last token in the file.
+func (s SourceCode) PositionIsPastLastLine(position symbols.Position) bool {
+	lastLine := uint(0)
+	for _, r := range s.Text {
+		if r == '\n' {
+			lastLine++
+		}
+	}
+
+	return position.Line > lastLine
+}
+
 // Tries to find the symbol under cursor position
 func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules *symbols_table.UnitModules) Word {
+	if s.PositionIsPastLastLine(cursorPosition) {
+		return NewWordBuilderE().Build()
+	}
+
 	index := cursorPosition.IndexIn(s.Text)
+	if index >= len(s.Text) {
+		if len(s.Text) == 0 {
+			return NewWordBuilderE().Build()
+		}
+		index = len(s.Text) - 1
+	}
 
 	baseFound := false
 	gettingAccess := false
@@ -126,6 +151,9 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 }
 
 func (s SourceCode) RewindBeforePreviousParenthesis(cursorPosition symbols.Position) option.Option[symbols.Position] {
+	if s.PositionIsPastLastLine(cursorPosition) {
+		return option.None[symbols.Position]()
+	}
 
 	parentFound := false
 	for {
@@ -135,6 +163,9 @@ func (s SourceCode) RewindBeforePreviousParenthesis(cursorPosition symbols.Posit
 
 		cursorPosition.Character -= 1
 		index := cursorPosition.IndexIn(s.Text)
+		if index >= len(s.Text) {
+			continue
+		}
 
 		if parentFound {
 			return option.Some(cursorPosition)

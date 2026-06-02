@@ -121,6 +121,17 @@ func (m *StructMember) GetType() *Type {
 	return &m.baseType
 }
 
+// WithType returns a shallow copy of m whose semantic type has been replaced.
+//
+// Generic-aware search uses this when resolving a member through a concrete
+// generic instantiation, for example returning `uint* entries` for a `Type*
+// entries` member reached through `List{uint}`. Returning a copy avoids
+// mutating the canonical generic member stored on the struct symbol.
+func (m StructMember) WithType(fieldType Type) *StructMember {
+	m.baseType = fieldType
+	return &m
+}
+
 func (m StructMember) GetBitRange() [2]uint {
 	return m.bitRange.Get()
 }

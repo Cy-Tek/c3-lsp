@@ -15,12 +15,37 @@ type FindSymbolsParams struct {
 	position           option.Option[symbols.Position]
 }
 
+// modulePathMatchesSuffix reports whether importedModule can be addressed by
+// suffix from the current scope. The match must start on a C3 module-path
+// boundary so an import like `mysdl3` does not satisfy a typed path of `sdl3`.
+func modulePathMatchesSuffix(importedModule string, scopedModule string) bool {
+	if scopedModule == "" {
+		return false
+	}
+
+	return importedModule == scopedModule || strings.HasSuffix(importedModule, "::"+scopedModule)
+}
+
+// appendModuleCandidate appends modulePath only once while preserving the
+// caller's discovery order. The order matters for deterministic completion
+// output and keeps existing relative/imported module behavior stable.
+func appendModuleCandidate(candidates []symbols.ModulePath, seen map[string]bool, modulePath symbols.ModulePath) []symbols.ModulePath {
+	moduleName := modulePath.GetName()
+	if seen[moduleName] {
+		return candidates
+	}
+
+	seen[moduleName] = true
+	return append(candidates, modulePath)
+}
+
 // Returns all symbols in scope.
 // Detail: StructMembers and Enumerables are inlined
 func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectState) []symbols.Indexable {
 	var symbolsCollection []symbols.Indexable
 
 	var currentContextModules []symbols.ModulePath
+	currentContextModuleSeen := make(map[string]bool)
 	var currentModule *symbols.Module
 	if params.position.IsSome() {
 		// Find current module
@@ -28,11 +53,11 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			if module.GetDocumentRange().HasPosition(params.position.Get()) {
 				// Only include current module in the search if there is no scopedToModule
 				if params.scopedToModulePath.IsNone() {
-					currentContextModules = append(currentContextModules, module.GetModule())
+					currentContextModules = appendModuleCandidate(currentContextModules, currentContextModuleSeen, module.GetModule())
 
 					// Also include explicitly imported modules so their symbols
 					for _, importedModule := range module.Imports {
-						currentContextModules = append(currentContextModules, symbols.NewModulePathFromString(importedModule))
+						currentContextModules = appendModuleCandidate(currentContextModules, currentContextModuleSeen, symbols.NewModulePathFromString(importedModule))
 					}
 				}
 				currentModule = module
@@ -41,22 +66,25 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 		}
 	}
 
-	if params.scopedToModulePath.IsSome() && currentModule != nil {
+	if params.scopedToModulePath.IsSome() {
 		scopedModulePath := params.scopedToModulePath.Get()
+		scopedModuleName := scopedModulePath.GetName()
 
 		// We must take into account that scopedModule path might be a partial path module
-		for _, importedModule := range currentModule.Imports {
-			if strings.HasSuffix(importedModule, scopedModulePath.GetName()) {
-				currentContextModules = append(currentContextModules, symbols.NewModulePathFromString(importedModule))
+		if currentModule != nil {
+			for _, importedModule := range currentModule.Imports {
+				if modulePathMatchesSuffix(importedModule, scopedModuleName) {
+					currentContextModules = appendModuleCandidate(currentContextModules, currentContextModuleSeen, symbols.NewModulePathFromString(importedModule))
+				}
+			}
+
+			currentModulePath := currentModule.GetModuleString()
+			if currentModulePath != "" && scopedModuleName != "" && !strings.HasPrefix(scopedModuleName, currentModulePath+"::") {
+				currentContextModules = appendModuleCandidate(currentContextModules, currentContextModuleSeen, symbols.NewModulePathFromString(currentModulePath+"::"+scopedModuleName))
 			}
 		}
 
-		currentModulePath := currentModule.GetModuleString()
-		if currentModulePath != "" && scopedModulePath.GetName() != "" && !strings.HasPrefix(scopedModulePath.GetName(), currentModulePath+"::") {
-			currentContextModules = append(currentContextModules, symbols.NewModulePathFromString(currentModulePath+"::"+scopedModulePath.GetName()))
-		}
-
-		currentContextModules = append(currentContextModules, scopedModulePath)
+		currentContextModules = appendModuleCandidate(currentContextModules, currentContextModuleSeen, scopedModulePath)
 	}
 
 	// -------------------------------------
@@ -70,19 +98,29 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			acceptedModules[modulePath.GetName()] = true
 		}
 
+		modulesToLookByName := make(map[string]*symbols.Module)
 		for _, parsedModules := range state.GetAllUnitModules() {
 			for _, module := range parsedModules.Modules() {
 				if acceptedModules[module.GetModuleString()] {
-					modulesToLook = append(modulesToLook, module)
+					modulesToLookByName[module.GetModuleString()] = module
 					continue
 				}
 
 				for _, modulePath := range currentContextModules {
-					if module.GetModule().IsSubModuleOf(modulePath) {
-						modulesToLook = append(modulesToLook, module)
+					if module.GetModuleString() != modulePath.GetName() && module.GetModule().IsSubModuleOf(modulePath) {
+						if _, exactMatch := modulesToLookByName[module.GetModuleString()]; !exactMatch {
+							modulesToLook = append(modulesToLook, module)
+						}
 						moduleOnly[module.GetModuleString()] = true
 						break
 					}
+				}
+			}
+		}
+		for _, parsedModules := range state.GetAllUnitModules() {
+			for _, module := range parsedModules.Modules() {
+				if modulesToLookByName[module.GetModuleString()] != nil {
+					modulesToLook = append(modulesToLook, module)
 				}
 			}
 		}
@@ -98,6 +136,7 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 		// Determine if this module is foreign (not the module the cursor is in).
 		// @private symbols should only be visible within their own module.
 		isForeignModule := currentModule == nil || module.GetModuleString() != currentModule.GetModuleString()
+		isCurrentDocumentModule := module.GetDocumentURI() == params.docId
 
 		// Only include Module itself, when text is not already prepended with same module name
 		isAlreadyPrepended := params.scopedToModulePath.IsNone() ||
@@ -126,7 +165,7 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			// When the user writes "some_module::", they want top-level enum type (eg. Foo),
 			// not individual enum values (ONE, TWO). Enum values are accessed
 			// via the enum type (e.g. Foo.ONE).
-			if params.scopedToModulePath.IsNone() {
+			if params.scopedToModulePath.IsNone() && !isForeignModule {
 				for _, enumerable := range enum.GetEnumerators() {
 					symbolsCollection = append(symbolsCollection, enumerable)
 				}
@@ -137,6 +176,12 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, strukt)
+		}
+		for _, bitstruct := range module.Bitstructs {
+			if isForeignModule && bitstruct.IsPrivate() {
+				continue
+			}
+			symbolsCollection = append(symbolsCollection, bitstruct)
 		}
 		for _, def := range module.Defs {
 			if isForeignModule && def.IsPrivate() {
@@ -154,8 +199,13 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			if isForeignModule && fault.IsPrivate() {
 				continue
 			}
-			symbolsCollection = append(symbolsCollection, fault)
-			if params.scopedToModulePath.IsNone() {
+			if fault.GetName() != "" {
+				symbolsCollection = append(symbolsCollection, fault)
+			}
+			// Current C3 faultdefs are anonymous containers around module-level
+			// constants. Surface the constants directly, including after explicit
+			// module paths, and keep the anonymous grouping node internal.
+			if params.scopedToModulePath.IsNone() || fault.GetName() == "" {
 				for _, constant := range fault.GetConstants() {
 					symbolsCollection = append(symbolsCollection, constant)
 				}
@@ -174,11 +224,11 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			}
 			symbolsCollection = append(symbolsCollection, function)
 
-			// Only inspect function bodies (local variables) for the current module,
-			// not for imported/foreign modules.
-			if params.scopedToModulePath.IsNone() && !isForeignModule && params.position.IsSome() && function.GetDocumentRange().HasPosition(params.position.Get()) {
-				symbolsCollection = append(symbolsCollection, function)
-
+			// Only inspect function bodies in the active document. Module-level
+			// symbols from same-module files are visible, but local variables are
+			// scoped by file ranges; using only line/column against another document
+			// can leak unrelated locals such as another method's `self`.
+			if params.scopedToModulePath.IsNone() && !isForeignModule && isCurrentDocumentModule && params.position.IsSome() && function.GetDocumentRange().HasPosition(params.position.Get()) {
 				for _, variable := range function.Variables {
 					s.logger.Debug(fmt.Sprintf("Checking %s variable:", variable.GetName()))
 					declarationPosition := variable.GetIdRange().End

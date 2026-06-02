@@ -8,6 +8,7 @@ import (
 	"github.com/pherrymason/c3-lsp/internal/lsp/search_params"
 	idx "github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func SearchUnderCursor_AccessPath(body string, optionalState ...TestState) SearchResult {
@@ -484,6 +485,23 @@ func TestProjectState_findClosestSymbolDeclaration_access_path_enums(t *testing.
 		fun := symbolOption.Get().(*idx.Function)
 		assert.Equal(t, "WindowStatus.isOpen", fun.GetName())
 		assert.Equal(t, "WindowStatus.isOpen", fun.GetFullName())
+	})
+}
+
+func TestProjectState_findClosestSymbolDeclaration_access_path_bitstructs(t *testing.T) {
+	t.Run("Should find bitstruct member with path definition", func(t *testing.T) {
+		symbolOption := SearchUnderCursor_AccessPath(
+			`bitstruct WindowFlags : ulong {
+				bool borderless : 4;
+				bool resizable : 5;
+			}
+			WindowFlags flags = WindowFlags.b|||orderless;`,
+		)
+
+		require.False(t, symbolOption.IsNone(), "Element not found")
+		member, ok := symbolOption.Get().(*idx.StructMember)
+		require.True(t, ok, fmt.Sprintf("The symbol is not a bitstruct member, %s was found", reflect.TypeOf(symbolOption.Get())))
+		assert.Equal(t, "borderless", member.GetName())
 	})
 }
 

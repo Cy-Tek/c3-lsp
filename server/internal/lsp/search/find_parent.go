@@ -18,7 +18,7 @@ func canReadMembersOf(s symbols.Indexable) bool {
 	// Theoretically, a 'distinct' cannot have members, and in fact any type obtained
 	// from a distinct cannot have its members accessed, but, for consistency, we
 	// specify 'true' here to indicate that we're handling a type, not some instance.
-	case *symbols.Struct, *symbols.Enum, *symbols.Fault, *symbols.Distinct:
+	case *symbols.Struct, *symbols.Bitstruct, *symbols.Enum, *symbols.Fault, *symbols.Distinct:
 		return true
 	case *symbols.Def:
 		// If Def resolves to a type, it can receive its members.
@@ -391,7 +391,11 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 			// (Can't write methods for them, for example)
 			for i := 0; i < len(members); i++ {
 				if members[i].GetName() == searchingSymbol.Text() {
-					elm = members[i]
+					member := members[i]
+					if member.GetType().IsGenericArgument() {
+						member = member.WithType(s.resolveType(*member.GetType(), symbolsHierarchy, projState))
+					}
+					elm = member
 					symbolsHierarchy = append(symbolsHierarchy, elm)
 					state.Advance()
 					foundMember = true
@@ -408,6 +412,44 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 				// Search in methods
 				newIterSearch, result := s.findMethod(
 					strukt.GetName(),
+					searchingSymbol,
+					docId,
+					searchParams,
+					projState,
+					debugger,
+				)
+				if result.IsNone() {
+					return NewSearchResultEmpty(trackedModules)
+				}
+				iterSearch = newIterSearch
+				elm = result.Get()
+				symbolsHierarchy = append(symbolsHierarchy, elm)
+				state.Advance()
+			}
+
+		case *symbols.Bitstruct:
+			bitstruct := elm.(*symbols.Bitstruct)
+			members := bitstruct.Members()
+			searchingSymbol := state.GetNextSymbol()
+			foundMember := false
+
+			for i := 0; i < len(members); i++ {
+				if members[i].GetName() == searchingSymbol.Text() {
+					elm = members[i]
+					symbolsHierarchy = append(symbolsHierarchy, elm)
+					state.Advance()
+					foundMember = true
+					break
+				}
+			}
+
+			if !foundMember {
+				if !methodsReadable {
+					return NewSearchResultEmpty(trackedModules)
+				}
+
+				newIterSearch, result := s.findMethod(
+					bitstruct.GetName(),
 					searchingSymbol,
 					docId,
 					searchParams,
@@ -450,6 +492,10 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 	switch elm.(type) {
 	case *symbols.Variable:
 		variable, _ := elm.(*symbols.Variable)
+		variable = l.resolveForeachVariableType(variable, projState.GetDocument(docId), projState, debugger)
+		if variable.GetType().GetName() == "" {
+			return nil
+		}
 		symbol = sourcecode.NewWord(variable.GetType().GetName(), variable.GetIdRange())
 	case *symbols.StructMember:
 		sm, _ := elm.(*symbols.StructMember)
@@ -542,12 +588,33 @@ func (l *Search) resolveType(_type symbols.Type, hierarchySymbols []symbols.Inde
 				escape = true
 			}
 
+		case *symbols.Def:
+			def := elm.(*symbols.Def)
+			if def.ResolvesToType() && def.ResolvedType().HasGenericArguments() {
+				parentType = def.ResolvedType()
+				escape = true
+			}
+
+		case *symbols.Distinct:
+			distinct := elm.(*symbols.Distinct)
+			if distinct.GetBaseType().HasGenericArguments() {
+				parentType = distinct.GetBaseType()
+				escape = true
+			}
+
+		case *symbols.Variable:
+			variable := elm.(*symbols.Variable)
+			if variable.GetType().HasGenericArguments() {
+				parentType = variable.GetType()
+				escape = true
+			}
+
 		case *symbols.Function:
 		}
 	}
 
 	if parentType != nil {
-		_type = parentType.GetGenericArgument(0)
+		_type = parentType.GetGenericArgument(0).WithDerivedShapeFrom(_type)
 
 		return _type
 	}

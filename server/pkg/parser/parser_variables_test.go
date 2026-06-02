@@ -6,6 +6,7 @@ import (
 	"github.com/pherrymason/c3-lsp/pkg/document"
 	idx "github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func assertVariableFound(t *testing.T, name string, symbols idx.Function) {
@@ -141,6 +142,61 @@ func TestExtractSymbols_find_variables(t *testing.T) {
 }
 
 func TestExtractSymbols_find_variables_in_nested_blocks(t *testing.T) {
+	t.Run("finds foreach variable declared from collection expression", func(t *testing.T) {
+		source := `module app;
+
+typedef ColorBuffer = List{uint};
+
+fn void ColorBuffer.clear_color(&self, uint color) {
+	foreach (&pixel : self.entries) {
+		*pixel = color;
+	}
+}`
+		doc := document.NewDocument("x", source)
+		parser := createParser()
+		symbols, _ := parser.ParseSymbols(&doc)
+
+		function := symbols.Get("app").GetChildrenFunctionByName("ColorBuffer.clear_color")
+		require.True(t, function.IsSome())
+
+		variable := function.Get().Variables["pixel"]
+		require.NotNil(t, variable, "variables: %v", function.Get().Variables)
+		assert.Equal(t, "pixel", variable.GetName())
+		assert.Equal(t, idx.NewRange(5, 11, 5, 16), variable.GetIdRange())
+		assert.Equal(t, idx.NewRange(5, 10, 5, 16), variable.GetDocumentRange())
+		require.True(t, variable.HasForeachInfo())
+		assert.Equal(t, "self.entries", variable.GetForeachInfo().Get().CollectionExpression)
+		assert.Equal(t, idx.NewRange(5, 19, 5, 31), variable.GetForeachInfo().Get().CollectionRange)
+		assert.True(t, variable.GetForeachInfo().Get().ByReference)
+	})
+
+	t.Run("finds indexed foreach variables and marks only the item as iterable", func(t *testing.T) {
+		source := `module app;
+
+fn void visit(int[] values) {
+	foreach (i, value : values) {
+		value;
+	}
+}`
+		doc := document.NewDocument("x", source)
+		parser := createParser()
+		symbols, _ := parser.ParseSymbols(&doc)
+
+		function := symbols.Get("app").GetChildrenFunctionByName("visit")
+		require.True(t, function.IsSome())
+
+		indexVariable := function.Get().Variables["i"]
+		require.NotNil(t, indexVariable, "variables: %v", function.Get().Variables)
+		assert.Equal(t, "usz", indexVariable.GetType().String())
+		assert.False(t, indexVariable.HasForeachInfo())
+
+		itemVariable := function.Get().Variables["value"]
+		require.NotNil(t, itemVariable, "variables: %v", function.Get().Variables)
+		require.True(t, itemVariable.HasForeachInfo())
+		assert.Equal(t, "values", itemVariable.GetForeachInfo().Get().CollectionExpression)
+		assert.False(t, itemVariable.GetForeachInfo().Get().ByReference)
+	})
+
 	t.Run("finds variable declared inside while block", func(t *testing.T) {
 		source := `fn void test() {
 	int top_level = 1;
