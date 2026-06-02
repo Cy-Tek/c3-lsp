@@ -50,6 +50,14 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 ) option.Option[symbols.Indexable] {
 
 	doc := state.GetDocument(docId)
+	if doc.SourceCode.PositionIsPastLastLine(position) {
+		return option.None[symbols.Indexable]()
+	}
+
+	if initializerMember := self.findInitializerMemberDeclaration(doc, position, state); initializerMember.IsSome() {
+		return initializerMember
+	}
+
 	searchParams := search_params.BuildSearchBySymbolUnderCursor(
 		doc,
 		*state.GetUnitModulesByDoc(doc.URI),
@@ -57,16 +65,29 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 	)
 
 	searchResult := self.findClosestSymbolDeclaration(searchParams, state, FindDebugger{enabled: self.debugEnabled, depth: 0})
+	if searchResult.result.IsSome() {
+		return option.Some(self.refineFoundSymbol(
+			searchResult.result.Get(),
+			doc,
+			state,
+			FindDebugger{enabled: self.debugEnabled, depth: 0},
+		))
+	}
 
 	return searchResult.result
 }
 
 func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParams, state *project_state.ProjectState) option.Option[protocol.Hover] {
 	doc := state.GetDocument(docURI)
+	pos := symbols.NewPositionFromLSPPosition(params.Position)
+	if doc.SourceCode.PositionIsPastLastLine(pos) {
+		return option.None[protocol.Hover]()
+	}
+
 	search := search_params.BuildSearchBySymbolUnderCursor(
 		doc,
 		*state.GetUnitModulesByDoc(doc.URI),
-		symbols.NewPositionFromLSPPosition(params.Position),
+		pos,
 	)
 
 	if c3.IsLanguageKeyword(search.Symbol()) {
@@ -78,7 +99,7 @@ func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParam
 		return option.None[protocol.Hover]()
 	}
 
-	foundSymbol := foundSymbolOption.Get()
+	foundSymbol := s.refineFoundSymbol(foundSymbolOption.Get(), doc, state, FindDebugger{depth: 0})
 
 	// expected behaviour:
 	// hovering on variables: display variable type + any description
@@ -128,6 +149,14 @@ func (self Search) findClosestSymbolDeclaration(searchParams search_params.Searc
 		searchResult := self.strictFindSymbolDeclarationInModule(searchParams, searchParams.LimitToModule().Get(), state, debugger.goIn())
 		if searchResult.IsSome() {
 			return searchResult
+		}
+
+		relativeModule := relativeLimitModuleCandidate(searchParams)
+		if relativeModule.IsSome() {
+			searchResult = self.strictFindSymbolDeclarationInModule(searchParams, relativeModule.Get(), state, debugger.goIn())
+			if searchResult.IsSome() {
+				return searchResult
+			}
 		}
 
 		return searchResult
@@ -288,6 +317,34 @@ func (self Search) findClosestSymbolDeclaration(searchParams search_params.Searc
 
 	// Not found...
 	return searchResult
+}
+
+// relativeLimitModuleCandidate returns a module path that may be addressed from
+// the current module without an explicit import.
+//
+// C3 lets code in `app` refer to a child module such as `app::sdl3` as
+// `sdl3::symbol`. Completion already surfaces those children by relative name;
+// hover and definition search use this helper to build the same current-module
+// prefix after the literal module path has failed. A single fallback is enough
+// because the relative form is anchored to the module containing the cursor.
+func relativeLimitModuleCandidate(searchParams search_params.SearchParams) option.Option[symbols.ModulePath] {
+	if !searchParams.LimitsSearchInModule() {
+		return option.None[symbols.ModulePath]()
+	}
+
+	limitedModule := searchParams.LimitToModule().Get()
+	limitedModuleName := limitedModule.GetName()
+	currentModuleName := searchParams.ModulePathInCursor().GetName()
+	if limitedModuleName == "" || currentModuleName == "" {
+		return option.None[symbols.ModulePath]()
+	}
+	if limitedModuleName == currentModuleName || strings.HasPrefix(limitedModuleName, currentModuleName+"::") {
+		return option.None[symbols.ModulePath]()
+	}
+
+	return option.Some(
+		symbols.NewModulePathFromString(currentModuleName + "::" + limitedModuleName),
+	)
 }
 
 // Search symbols inside a given module

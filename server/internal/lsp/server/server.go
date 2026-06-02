@@ -159,6 +159,10 @@ func registerLanguageHandlers(handler *protocol.Handler, server *Server) {
 	handler.TextDocumentHover = server.TextDocumentHover
 	handler.TextDocumentDeclaration = server.TextDocumentDeclaration
 	handler.TextDocumentDefinition = server.TextDocumentDefinition
+	handler.TextDocumentReferences = server.TextDocumentReferences
+	handler.TextDocumentDocumentHighlight = server.TextDocumentDocumentHighlight
+	handler.TextDocumentPrepareRename = server.TextDocumentPrepareRename
+	handler.TextDocumentRename = server.TextDocumentRename
 	handler.TextDocumentDocumentSymbol = server.TextDocumentDocumentSymbol
 	handler.TextDocumentCompletion = server.TextDocumentCompletion
 	handler.TextDocumentSignatureHelp = server.TextDocumentSignatureHelp

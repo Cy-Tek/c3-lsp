@@ -3,9 +3,11 @@ package project_state
 import (
 	"testing"
 
+	"github.com/pherrymason/c3-lsp/internal/lsp/usage"
 	"github.com/pherrymason/c3-lsp/pkg/document"
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/pherrymason/c3-lsp/pkg/parser"
+	"github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
 	"github.com/tliron/commonlog"
 )
@@ -37,4 +39,105 @@ func TestRefreshDocumentIdentifiers_should_clear_cached_stuff_test(t *testing.T)
 
 	result = s.fqnIndex.Search("app::something_new.main")
 	assert.Equal(t, 1, len(result))
+}
+
+func TestRefreshDocumentIdentifiers_indexes_bitstructs_by_fqn(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+	doc := document.NewDocument(
+		"app.c3",
+		`module app;
+
+bitstruct WindowFlags : ulong
+{
+	bool borderless : 4;
+}`,
+	)
+
+	s.RefreshDocumentIdentifiers(&doc, &p)
+
+	result := s.SearchByFQN("app::WindowFlags")
+	if assert.Len(t, result, 1) {
+		assert.Equal(t, "WindowFlags", result[0].GetName())
+	}
+}
+
+func TestProjectStateRefreshDocumentIdentifiersIndexesUsageCandidates(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+	doc := document.NewDocument("app.c3", `module app;
+
+int value = 1;
+
+fn int read()
+{
+	return value;
+}`)
+
+	s.RefreshDocumentIdentifiers(&doc, &p)
+
+	assert.Contains(t, usageOccurrenceNames(s.GetUsageIndex().OccurrencesNamed("value")), "value")
+	assert.NotEmpty(t, s.GetUsageIndex().UnresolvedInDocument("app.c3"))
+}
+
+func TestProjectStateDeleteAndRenameDocumentMaintainUsageIndex(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+	doc := document.NewDocument("old.c3", `module app;
+
+int value = 1;
+`)
+
+	s.RefreshDocumentIdentifiers(&doc, &p)
+	s.RenameDocument("old.c3", "new.c3")
+
+	assert.NotNil(t, s.GetDocument("new.c3"))
+	assert.Empty(t, s.GetUsageIndex().UnresolvedInDocument("old.c3"))
+	assert.NotEmpty(t, s.GetUsageIndex().UnresolvedInDocument("new.c3"))
+
+	s.DeleteDocument("new.c3")
+
+	assert.Empty(t, s.GetUsageIndex().UnresolvedInDocument("new.c3"))
+	assert.Empty(t, s.GetUsageIndex().OccurrencesNamed("value"))
+}
+
+func TestProjectStateRefreshDocumentIdentifiersRequeuesLoadedUsageCandidates(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+	first := document.NewDocument("first.c3", `module app;
+
+int value = 1;
+`)
+	second := document.NewDocument("second.c3", `module app;
+
+int other = 1;
+`)
+	s.RefreshDocumentIdentifiers(&first, &p)
+	resolved := s.GetUsageIndex().ResolvedInDocument("first.c3")
+	resolved = append(resolved, usage.Occurrence{
+		Symbol: usage.SymbolKey{
+			Name:        "value",
+			DocumentURI: "first.c3",
+			IDRange:     symbols.NewRange(2, 4, 2, 9),
+		},
+		DocID:      "first.c3",
+		Range:      symbols.NewRange(2, 4, 2, 9),
+		Role:       usage.ValueReference,
+		IsResolved: true,
+	})
+	s.GetUsageIndex().ReplaceDocument("first.c3", resolved)
+	assert.Empty(t, s.GetUsageIndex().UnresolvedInDocument("first.c3"))
+
+	s.RefreshDocumentIdentifiers(&second, &p)
+
+	assert.NotEmpty(t, s.GetUsageIndex().UnresolvedInDocument("first.c3"))
+}
+
+func usageOccurrenceNames(occurrences []usage.Occurrence) []string {
+	names := make([]string, 0, len(occurrences))
+	for _, occurrence := range occurrences {
+		names = append(names, occurrence.Symbol.Name)
+	}
+
+	return names
 }

@@ -23,4 +23,12 @@ type SearchInterface interface {
 		ctx context.CursorContext,
 		state *project_state.ProjectState,
 	) []protocol.CompletionItem
+
+	// FindReferencesInWorkspace finds semantic references to the symbol at the given position.
+	FindReferencesInWorkspace(
+		docId string,
+		position symbols.Position,
+		includeDeclaration bool,
+		state *project_state.ProjectState,
+	) []ReferenceLocation
 }

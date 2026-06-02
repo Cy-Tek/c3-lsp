@@ -29,6 +29,9 @@ func (s *Server) Initialize(serverName string, serverVersion string, capabilitie
 		TriggerCharacters:   []string{"(", ","},
 		RetriggerCharacters: []string{")"},
 	}
+	capabilities.RenameProvider = protocol.RenameOptions{
+		PrepareProvider: cast.ToPtr(true),
+	}
 	capabilities.Workspace = &protocol.ServerCapabilitiesWorkspace{
 		FileOperations: &protocol.ServerCapabilitiesWorkspaceFileOperations{
 			DidDelete: &protocol.FileOperationRegistrationOptions{

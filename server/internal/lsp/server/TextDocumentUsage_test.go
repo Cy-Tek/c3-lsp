@@ -1,0 +1,222 @@
+package server
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/pherrymason/c3-lsp/internal/lsp/project_state"
+	"github.com/pherrymason/c3-lsp/internal/lsp/search"
+	"github.com/pherrymason/c3-lsp/pkg/document"
+	"github.com/pherrymason/c3-lsp/pkg/option"
+	"github.com/pherrymason/c3-lsp/pkg/parser"
+	"github.com/pherrymason/c3-lsp/pkg/symbols"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tliron/commonlog"
+	protocol "github.com/tliron/glsp/protocol_3_16"
+)
+
+func TestTextDocumentDocumentHighlightReturnsSameDocumentOccurrences(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+int value = 1;
+
+fn int read()
+{
+	return val|||ue;
+}`)
+	appDocID := "/tmp/app.c3"
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, appDocID, source)
+	registerUsageTestDoc(t, server, "/tmp/other.c3", `module app;
+
+fn int other()
+{
+	return value;
+}`)
+
+	highlights, err := server.TextDocumentDocumentHighlight(nil, &protocol.DocumentHighlightParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []protocol.DocumentHighlight{
+		{Range: findUsageRange(source, "value", 1).ToLSP()},
+		{Range: findUsageRange(source, "value", 2).ToLSP()},
+	}, highlights)
+}
+
+func TestTextDocumentPrepareRenameReturnsRangeWithPlaceholder(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+int value = 1;
+
+fn int read()
+{
+	return val|||ue;
+}`)
+	appDocID := "/tmp/app.c3"
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, appDocID, source)
+
+	result, err := server.TextDocumentPrepareRename(nil, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.IsType(t, protocol.RangeWithPlaceholder{}, result)
+	assert.Equal(t, protocol.RangeWithPlaceholder{
+		Range:       findUsageRange(source, "value", 1).ToLSP(),
+		Placeholder: "value",
+	}, result)
+}
+
+func TestTextDocumentRenameEditsResolvedReferencesWithoutShadowedLocals(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+int value = 1;
+
+fn int shadow()
+{
+	int value = 2;
+	return value;
+}
+
+fn int read()
+{
+	return val|||ue;
+}`)
+	appDocID := "/tmp/app.c3"
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, appDocID, source)
+
+	edit, err := server.TextDocumentRename(nil, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+		NewName: "renamed",
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, edit)
+	assert.Equal(t, []protocol.TextEdit{
+		{Range: findUsageRange(source, "value", 1).ToLSP(), NewText: "renamed"},
+		{Range: findUsageRange(source, "value", 4).ToLSP(), NewText: "renamed"},
+	}, edit.Changes[appURI])
+}
+
+func TestTextDocumentRenameRejectsInvalidNewName(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+int value = 1;
+
+fn int read()
+{
+	return val|||ue;
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	edit, err := server.TextDocumentRename(nil, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+		NewName: "not valid",
+	})
+
+	require.Error(t, err)
+	assert.Nil(t, edit)
+}
+
+func TestRegisteredHandlersIncludeUsageConsumers(t *testing.T) {
+	handler := protocol.Handler{}
+	registerLanguageHandlers(&handler, &Server{})
+
+	assert.NotNil(t, handler.TextDocumentDocumentHighlight)
+	assert.NotNil(t, handler.TextDocumentPrepareRename)
+	assert.NotNil(t, handler.TextDocumentRename)
+}
+
+func TestInitializeAdvertisesPrepareRename(t *testing.T) {
+	server := newUsageTestServer(t)
+
+	result, err := server.Initialize(
+		"c3lsp",
+		"test",
+		protocol.ServerCapabilities{},
+		nil,
+		&protocol.InitializeParams{},
+	)
+
+	require.NoError(t, err)
+	initializeResult := result.(protocol.InitializeResult)
+	renameOptions, ok := initializeResult.Capabilities.RenameProvider.(protocol.RenameOptions)
+	require.True(t, ok)
+	require.NotNil(t, renameOptions.PrepareProvider)
+	assert.True(t, *renameOptions.PrepareProvider)
+}
+
+func newUsageTestServer(t *testing.T) *Server {
+	t.Helper()
+
+	logger := commonlog.MockLogger{}
+	state := project_state.NewProjectState(logger, option.Some("dummy"), false)
+	parser := parser.NewParser(logger)
+	searchImpl := search.NewSearch(logger, false)
+
+	return &Server{
+		state:  &state,
+		parser: &parser,
+		search: &searchImpl,
+	}
+}
+
+func registerUsageTestDoc(t *testing.T, server *Server, docID string, source string) {
+	t.Helper()
+
+	doc := document.NewDocument(docID, source)
+	server.state.RefreshDocumentIdentifiers(&doc, server.parser)
+}
+
+func parseUsageBodyWithCursor(source string) (string, symbols.Position) {
+	cursorIndex := strings.Index(source, "|||")
+	if cursorIndex < 0 {
+		panic("missing cursor marker")
+	}
+
+	sourceWithoutCursor := strings.Replace(source, "|||", "", 1)
+	position := document.NewDocument("cursor.c3", sourceWithoutCursor).SourceCode.OffsetToPosition(cursorIndex)
+
+	return sourceWithoutCursor, position
+}
+
+func findUsageRange(source string, text string, nth int) symbols.Range {
+	offset := -1
+	searchStart := 0
+	for i := 0; i < nth; i++ {
+		next := strings.Index(source[searchStart:], text)
+		if next < 0 {
+			panic("range text not found")
+		}
+		offset = searchStart + next
+		searchStart = offset + len(text)
+	}
+
+	sourceCode := document.NewDocument("range.c3", source).SourceCode
+	return symbols.Range{
+		Start: sourceCode.OffsetToPosition(offset),
+		End:   sourceCode.OffsetToPosition(offset + len(text)),
+	}
+}

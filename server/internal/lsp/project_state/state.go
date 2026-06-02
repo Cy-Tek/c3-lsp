@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	trie "github.com/pherrymason/c3-lsp/internal/lsp/symbol_trie"
+	"github.com/pherrymason/c3-lsp/internal/lsp/usage"
 	"github.com/pherrymason/c3-lsp/pkg/document"
 	"github.com/pherrymason/c3-lsp/pkg/fs"
 	"github.com/pherrymason/c3-lsp/pkg/option"
@@ -22,6 +23,7 @@ type ProjectState struct {
 	documents    *document.DocumentStore    // Active documents store
 	symbolsTable symbols_table.SymbolsTable // Source of truth - hierarchical storage (Document → Module → Symbols)
 	fqnIndex     *trie.Trie                 // Fast lookup index - trie-based Full Qualified Name search (module::symbol)
+	usageIndex   *usage.Index               // Fast lookup index for declarations and resolved usage occurrences
 
 	diagnostics map[string][]protocol.Diagnostic
 
@@ -37,6 +39,7 @@ func NewProjectState(logger commonlog.Logger, languageVersion option.Option[stri
 		documents:     document.NewDocumentStore(fs.FileStorage{}),
 		symbolsTable:  symbols_table.NewSymbolsTable(),
 		fqnIndex:      trie.NewTrie(),
+		usageIndex:    usage.NewIndex(),
 		diagnostics:   make(map[string][]protocol.Diagnostic),
 		documentLocks: make(map[string]*sync.Mutex),
 
@@ -70,6 +73,11 @@ func (s *ProjectState) GetAllUnitModules() map[protocol.DocumentUri]symbols_tabl
 
 func (s *ProjectState) SearchByFQN(query string) []symbols.Indexable {
 	return s.fqnIndex.Search(query)
+}
+
+// GetUsageIndex returns the in-memory symbol occurrence index owned by the project state.
+func (s *ProjectState) GetUsageIndex() *usage.Index {
+	return s.usageIndex
 }
 
 func (s *ProjectState) GetDocumentDiagnostics() map[string][]protocol.Diagnostic {
@@ -125,6 +133,8 @@ func (s *ProjectState) RefreshDocumentIdentifiers(doc *document.Document, parser
 	s.documents.Set(doc)
 	s.symbolsTable.Register(parsedModules, pendingTypes)
 	s.indexParsedSymbols(parsedModules, doc.URI)
+	s.usageIndex.MarkResolvedReferencesDirty()
+	s.usageIndex.ReplaceDocument(doc.URI, usage.CollectDocumentOccurrences(doc, parsedModules))
 }
 
 func (s *ProjectState) DeleteDocument(docId string) {
@@ -133,11 +143,14 @@ func (s *ProjectState) DeleteDocument(docId string) {
 
 	s.symbolsTable.DeleteDocument(docId)
 	s.fqnIndex.ClearByTag(docId)
+	s.usageIndex.DeleteDocument(docId)
 }
 
 func (s *ProjectState) RenameDocument(oldDocId string, newDocId string) {
+	s.documents.Rename(oldDocId, newDocId)
 	s.fqnIndex.ClearByTag(oldDocId)
 	s.symbolsTable.RenameDocument(oldDocId, newDocId)
+	s.usageIndex.RenameDocument(oldDocId, newDocId)
 
 	x := s.symbolsTable.GetByDoc(newDocId)
 	s.indexParsedSymbols(*x, newDocId)
@@ -179,6 +192,9 @@ func (s *ProjectState) indexParsedSymbols(parsedModules symbols_table.UnitModule
 		}
 		for _, strukt := range module.Structs {
 			s.fqnIndex.Insert(strukt)
+		}
+		for _, bitstruct := range module.Bitstructs {
+			s.fqnIndex.Insert(bitstruct)
 		}
 		for _, def := range module.Defs {
 			s.fqnIndex.Insert(def)
