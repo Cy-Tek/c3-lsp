@@ -81,6 +81,10 @@ func (d *Document) updateParsedTree() {
 
 func (d *Document) HasPointInFrontSymbol(position symbols.Position) bool {
 	index := position.IndexIn(d.SourceCode.Text)
+	if index >= len(d.SourceCode.Text) {
+		return false
+	}
+
 	start, _, _ := d.getWordIndexLimits(index)
 
 	if start == 0 {
@@ -96,9 +100,13 @@ func (d *Document) HasPointInFrontSymbol(position symbols.Position) bool {
 
 func (d *Document) HasModuleSeparatorInFrontSymbol(position symbols.Position) bool {
 	index := position.IndexIn(d.SourceCode.Text)
+	if index >= len(d.SourceCode.Text) {
+		return false
+	}
+
 	start, _, _ := d.getWordIndexLimits(index)
 
-	if start == 0 {
+	if start < 2 {
 		return false
 	}
 

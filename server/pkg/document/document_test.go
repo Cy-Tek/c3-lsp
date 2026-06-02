@@ -62,6 +62,14 @@ func TestDocument_HasPointInFrontSymbol(t *testing.T) {
 	}
 }
 
+func TestDocument_symbol_prefix_checks_are_safe_past_end_of_file(t *testing.T) {
+	doc := NewDocument("x", "module app;\nfn void main() {}\n")
+	positionPastEOF := idx.Position{Line: 200, Character: 80}
+
+	assert.False(t, doc.HasPointInFrontSymbol(positionPastEOF))
+	assert.False(t, doc.HasModuleSeparatorInFrontSymbol(positionPastEOF))
+}
+
 func TestDocument_ParentSymbolInPosition(t *testing.T) {
 	cases := []struct {
 		source   string

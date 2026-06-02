@@ -10,7 +10,7 @@ import (
 )
 
 const version = "0.5.0"
-const prerelease = false
+const prerelease = true
 const appName = "C3-LSP"
 
 func main() {
@@ -22,7 +22,7 @@ func main() {
 	}
 
 	if showVersion {
-		fmt.Printf("%s\n", version)
+		fmt.Printf("%s\n", appVersion())
 		return
 	}
 

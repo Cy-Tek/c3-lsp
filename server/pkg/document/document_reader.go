@@ -139,6 +139,10 @@ func (d *Document) indexToPosition(index int) symbols.Position {
 // Returns start and end index of symbol present in index.
 // If no symbol is found in index, error will be returned
 func (d *Document) getWordIndexLimits(index int) (int, int, error) {
+	if index < 0 || index >= len(d.SourceCode.Text) {
+		return 0, 0, errors.New("No symbol at position")
+	}
+
 	if !utils.IsAZ09_(rune(d.SourceCode.Text[index])) {
 		return 0, 0, errors.New("No symbol at position")
 	}

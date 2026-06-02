@@ -2,7 +2,6 @@ package document
 
 import (
 	"github.com/pherrymason/c3-lsp/pkg/fs"
-	"github.com/pherrymason/c3-lsp/pkg/utils"
 	"github.com/pkg/errors"
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -80,12 +79,20 @@ func (s *DocumentStore) Delete(docId string) {
 	delete(s.documents, docId)
 }
 
+func (s *DocumentStore) normalizedDocumentID(pathOrURI string) string {
+	path, err := s.normalizePath(pathOrURI)
+	if err != nil {
+		return pathOrURI
+	}
+	return path
+}
+
 func (s *DocumentStore) Rename(oldDocURI string, newDocURI string) {
-	oldDocId := utils.NormalizePath(oldDocURI)
-	newDocId := utils.NormalizePath(newDocURI)
+	oldDocId := s.normalizedDocumentID(oldDocURI)
+	newDocId := s.normalizedDocumentID(newDocURI)
 
 	if val, ok := s.documents[oldDocId]; ok {
-		val.URI = newDocURI
+		val.URI = newDocId
 		s.documents[newDocId] = val
 		// Eliminar la clave antigua
 		delete(s.documents, oldDocId)
