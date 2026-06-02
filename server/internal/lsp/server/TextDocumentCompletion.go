@@ -16,6 +16,9 @@ func (h *Server) TextDocumentCompletion(context *glsp.Context, params *protocol.
 		utils.NormalizePath(params.TextDocument.URI),
 		h.state,
 	)
+	if params.Context != nil && params.Context.TriggerCharacter != nil {
+		cursorContext.CompletionTrigger = *params.Context.TriggerCharacter
+	}
 
 	suggestions := h.search.BuildCompletionList(
 		cursorContext,

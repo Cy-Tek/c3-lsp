@@ -57,6 +57,33 @@ func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Posi
 	return (!containsModulePathSeparator && !containsChainSeparator) || (containsModulePathSeparator && !containsChainSeparator), sentence
 }
 
+// recoverDotTriggerAccessPath builds a synthetic chain context when the completion
+// request was triggered by "." and the client reports the cursor before the dot
+// is inserted in the document text.
+//
+// This occurs in editors that request completion on trigger characters before
+// applying the character itself. Without this fallback, presses on "." can look
+// like ordinary scope completion even when the intent is to access members or
+// methods.
+func recoverDotTriggerAccessPath(
+	symbolInPosition sourcecode.Word,
+	completionTrigger string,
+) sourcecode.Word {
+	if completionTrigger != "." || symbolInPosition.IsSeparator() || symbolInPosition.HasAccessPath() || symbolInPosition.Text() == "" {
+		return symbolInPosition
+	}
+
+	end := symbolInPosition.TextRange().End
+	dotRange := symbols.NewRange(
+		end.Line,
+		end.Character,
+		end.Line,
+		end.Character,
+	)
+
+	return sourcecode.NewWordBuilder(".", dotRange).WithAccessPath([]sourcecode.Word{symbolInPosition}).Build()
+}
+
 // Checks if writing seems to be a chain of components (example: aStruct.aMember)
 // If that's the case, it will return the position of the last character of previous token
 func isCompletingAChain(doc *document.Document, cursorPosition symbols.Position) (bool, symbols.Position) {
@@ -178,6 +205,29 @@ func completionItemForIndexable(s symbols.Indexable) protocol.CompletionItem {
 	}
 }
 
+// methodCompletionReplacementRange returns the access-member range overwritten
+// when inserting a method name. Methods are stored as `Type.method`, but member
+// completion should insert only `method` after the receiver separator.
+func methodCompletionReplacementRange(symbolToSearch sourcecode.Word) protocol.Range {
+	return protocol_utils.NewLSPRange(
+		uint32(symbolToSearch.PrevAccessPath().TextRange().Start.Line),
+		uint32(symbolToSearch.PrevAccessPath().TextRange().End.Character+1),
+		uint32(symbolToSearch.PrevAccessPath().TextRange().Start.Line),
+		uint32(symbolToSearch.PrevAccessPath().TextRange().End.Character+2),
+	)
+}
+
+// completionItemForMethod builds the shared LSP item shape for method
+// completions from either trie-backed or scoped method lookup.
+func completionItemForMethod(fn *symbols.Function, replacementRange protocol.Range) protocol.CompletionItem {
+	item := completionItemForIndexable(fn)
+	item.TextEdit = protocol.TextEdit{
+		NewText: fn.GetMethodName(),
+		Range:   replacementRange,
+	}
+	return item
+}
+
 // completionItemForLanguageToken creates a keyword completion item and, for C3
 // tokens that begin with non-identifier prefix characters, attaches an explicit
 // replacement edit for the full token under the cursor.
@@ -277,12 +327,7 @@ func (s *Search) BuildMethodCompletions(
 		query = parentTypeFQN + "." + symbolToSearch.Text() + "*"
 	}
 
-	replacementRange := protocol_utils.NewLSPRange(
-		uint32(symbolToSearch.PrevAccessPath().TextRange().Start.Line),
-		uint32(symbolToSearch.PrevAccessPath().TextRange().End.Character+1),
-		uint32(symbolToSearch.PrevAccessPath().TextRange().Start.Line),
-		uint32(symbolToSearch.PrevAccessPath().TextRange().End.Character+2),
-	)
+	replacementRange := methodCompletionReplacementRange(symbolToSearch)
 	methods = state.SearchByFQN(query)
 	for _, idx := range methods {
 		fn, success := idx.(*symbols.Function)
@@ -290,20 +335,80 @@ func (s *Search) BuildMethodCompletions(
 			s.logger.Warningf("unexpected: query returned non function symbol of type %T, skipping", idx)
 			continue
 		}
-		kind := idx.GetKind()
-		items = append(items, protocol.CompletionItem{
-			Label: fn.GetName(),
-			Kind:  &kind,
-			TextEdit: protocol.TextEdit{
-				NewText: fn.GetMethodName(),
-				Range:   replacementRange,
-			},
-			Documentation: GetCompletableDocComment(fn),
-			Detail:        GetCompletionDetail(fn),
-		})
+		items = append(items, completionItemForMethod(fn, replacementRange))
 	}
 
 	return items
+}
+
+// BuildScopedMethodCompletions searches the symbols visible from docId and
+// position for extension methods whose receiver type matches parentType.
+//
+// Method declarations do not have to live in the exact module that declares the
+// receiver type. Project modules commonly place an opaque typedef in a parent
+// module such as `sdl3` while defining methods for that type in a child module
+// such as `sdl3::renderer`. Searching the loadable scope preserves normal
+// import/private visibility rules while still allowing parent and child modules
+// of the resolved receiver type to contribute methods.
+func (s *Search) BuildScopedMethodCompletions(
+	state *l.ProjectState,
+	parentType symbols.Indexable,
+	docId string,
+	position symbols.Position,
+	filterMembers bool,
+	symbolToSearch sourcecode.Word,
+) []protocol.CompletionItem {
+	var items []protocol.CompletionItem
+	seen := make(map[string]bool)
+
+	replacementRange := methodCompletionReplacementRange(symbolToSearch)
+
+	scopeSymbols := s.findSymbolsInScope(FindSymbolsParams{
+		docId:              docId,
+		scopedToModulePath: option.None[symbols.ModulePath](),
+		position:           option.Some(position),
+	}, state)
+
+	for _, idx := range scopeSymbols {
+		fn, success := idx.(*symbols.Function)
+		if !success || !methodReceiverMatchesType(fn, parentType) {
+			continue
+		}
+		if filterMembers && !strings.HasPrefix(fn.GetMethodName(), symbolToSearch.Text()) {
+			continue
+		}
+		if seen[fn.GetFQN()] {
+			continue
+		}
+		seen[fn.GetFQN()] = true
+
+		items = append(items, completionItemForMethod(fn, replacementRange))
+	}
+
+	return items
+}
+
+// methodReceiverMatchesType reports whether fn is an extension method for
+// parentType in a module that can reasonably extend that type.
+//
+// The receiver identifier is stored as source text, so the primary match is the
+// receiver type's leaf name. The module check then prevents unrelated imported
+// modules that happen to define the same receiver name from leaking methods into
+// completions, while still allowing methods in parent/child modules of the
+// receiver's declaration module.
+func methodReceiverMatchesType(fn *symbols.Function, parentType symbols.Indexable) bool {
+	typeIdentifier := fn.GetTypeIdentifier()
+	if typeIdentifier != parentType.GetName() && typeIdentifier != parentType.GetFQN() {
+		return false
+	}
+
+	parentModule := parentType.GetModule()
+	if parentModule.IsEmpty() {
+		return true
+	}
+
+	functionModule := symbols.NewModulePathFromString(fn.GetModuleString())
+	return functionModule.IsImplicitlyImported(parentModule)
 }
 
 // Returns: []CompletionItem | CompletionList | nil
@@ -342,6 +447,10 @@ func (s *Search) BuildCompletionList(
 		state.GetUnitModulesByDoc(doc.URI),
 	)
 
+	symbolInPosition = recoverDotTriggerAccessPath(
+		symbolInPosition,
+		ctx.CompletionTrigger)
+
 	if initializerItems, isInitializerContext := s.buildInitializerCompletionItems(doc, ctx.Position, state); isInitializerContext {
 		return initializerItems
 	}
@@ -365,8 +474,14 @@ func (s *Search) BuildCompletionList(
 	}
 	s.logger.Debug(fmt.Sprintf("building completion list: \"%s\"", symbolInPosition.Text())) //TODO warp %s en "
 
-	// Check if module path is being written/exists
-	isCompletingModulePath, possibleModulePath := isCompletingAModulePath(doc, ctx.Position)
+	// Check if module path is being written/exists. A dot trigger with a
+	// synthesized access path is member completion; avoid reclassifying it by
+	// scanning raw text that may not contain the trigger character yet.
+	isCompletingModulePath := false
+	possibleModulePath := ""
+	if !(ctx.CompletionTrigger == "." && symbolInPosition.HasAccessPath()) {
+		isCompletingModulePath, possibleModulePath = isCompletingAModulePath(doc, ctx.Position)
+	}
 
 	moduleCompletionContext := modulePathCompletionContext{
 		modulePath: option.None[symbols.ModulePath](),
@@ -405,6 +520,7 @@ func (s *Search) BuildCompletionList(
 			symbolInPosition,
 			searchParams,
 			state,
+			ctx.Position,
 			FindDebugger{depth: 0, enabled: true},
 		)
 
@@ -432,6 +548,7 @@ func (s *Search) BuildCompletionList(
 					placeholderSymbol,
 					searchParams,
 					state,
+					ctx.Position,
 					FindDebugger{depth: 0, enabled: true},
 				)
 				items = append(items, initialItems...)
@@ -470,7 +587,7 @@ func (s *Search) BuildCompletionList(
 			// If this struct was the base type of a non-inline distinct variable,
 			// do not suggest its methods, as they cannot be accessed
 			if methodsReadable {
-				items = append(items, s.BuildMethodCompletions(state, strukt.GetFQN(), filterMembers, symbolInPosition)...)
+				items = append(items, s.BuildScopedMethodCompletions(state, strukt, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
 			}
 
 		case *symbols.Bitstruct:
@@ -483,7 +600,7 @@ func (s *Search) BuildCompletionList(
 			}
 
 			if methodsReadable {
-				items = append(items, s.BuildMethodCompletions(state, bitstruct.GetFQN(), filterMembers, symbolInPosition)...)
+				items = append(items, s.BuildScopedMethodCompletions(state, bitstruct, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
 			}
 
 		case *symbols.Enumerator:
@@ -557,7 +674,7 @@ func (s *Search) BuildCompletionList(
 			}
 
 			if methodsReadable {
-				items = append(items, s.BuildMethodCompletions(state, enum.GetFQN(), filterMembers, symbolInPosition)...)
+				items = append(items, s.BuildScopedMethodCompletions(state, enum, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
 			}
 
 		case *symbols.Fault:
@@ -583,7 +700,7 @@ func (s *Search) BuildCompletionList(
 			}
 
 			if methodsReadable {
-				items = append(items, s.BuildMethodCompletions(state, fault.GetFQN(), filterMembers, symbolInPosition)...)
+				items = append(items, s.BuildScopedMethodCompletions(state, fault, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
 			}
 		}
 	} else {
@@ -847,6 +964,7 @@ func (s *Search) findParentTypeWithCompletions(
 	symbolInPosition sourcecode.Word,
 	searchParams sp.SearchParams,
 	state *l.ProjectState,
+	completionPosition symbols.Position,
 	debugger FindDebugger,
 ) (bool, int, []protocol.CompletionItem, option.Option[symbols.Indexable]) {
 	prevIndexableResult := s.findInParentSymbols(searchParams, state, debugger)
@@ -885,7 +1003,7 @@ func (s *Search) findParentTypeWithCompletions(
 			// base type, an instance of it, or an instance of an inline distinct
 			// pointing to it.
 			if methodsReadable {
-				items = append(items, s.BuildMethodCompletions(state, distinct.GetFQN(), filterMembers, symbolInPosition)...)
+				items = append(items, s.BuildScopedMethodCompletions(state, distinct, searchParams.DocId().Get(), completionPosition, filterMembers, symbolInPosition)...)
 			}
 
 			if distinct.IsInline() {

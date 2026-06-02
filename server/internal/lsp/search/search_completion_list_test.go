@@ -2508,6 +2508,31 @@ fn void func() {
 	}
 }
 
+func TestBuildCompletionList_struct_triggered_by_dot_without_dot_in_buffer(t *testing.T) {
+	source := `struct Color { int red; int green; int blue; }
+	fn void Color.toHex() {}
+	fn void main() {
+    Color c;
+    c|||
+	}`
+	state := NewTestState()
+	cursorlessSource, position := parseBodyWithCursor(source)
+	state.registerDoc("test.c3", cursorlessSource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "test.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assert.Len(t, completionList, 4)
+	assertCompletionLabels(t, completionList, "red", "green", "blue", "Color.toHex")
+}
+
 func TestBuildCompletionList_interfaces(t *testing.T) {
 	t.Run("should complete interface name", func(t *testing.T) {
 
@@ -3771,6 +3796,45 @@ func TestBuildCompletionList_struct_bare_dot_cross_module(t *testing.T) {
 	for name, found := range expectedNames {
 		assert.True(t, found, "Expected value '%s' in completion list, got: %v", name, completionList)
 	}
+}
+
+func TestBuildCompletionList_opaque_typedef_methods_in_child_module(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("sdl3.c3",
+		`module sdl3;
+		typedef Renderer = void;`)
+	state.registerDoc("renderer.c3",
+		`module sdl3::renderer;
+		import sdl3;
+
+		fn void Renderer.destroy(&self) {}
+		fn void? Renderer.clear(&self) {}
+		fn void? Renderer.present(&self) {}`)
+
+	appSource, position := parseBodyWithCursor(`module gfx;
+import sdl3;
+
+Renderer* renderer;
+
+fn void render() {
+	renderer.|||;
+}`)
+	state.registerDoc("app.c3", appSource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	labels := completionLabelsByKind(completionList)
+	assert.Contains(t, labels, "Renderer.clear")
+	assert.Contains(t, labels, "Renderer.destroy")
+	assert.Contains(t, labels, "Renderer.present")
+	assert.Contains(t, labels["Renderer.clear"], protocol.CompletionItemKindMethod)
 }
 
 func TestBuildCompletionList_struct_bare_dot_various_contexts(t *testing.T) {

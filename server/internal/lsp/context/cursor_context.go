@@ -14,6 +14,10 @@ type CursorContext struct {
 	IsLiteral          bool
 	IsIdentifier       bool
 	IsModuleIdentifier bool
+	// CompletionTrigger stores the character that triggered completion, when available.
+	// It is non-empty for trigger-character completion requests, and empty for
+	// manual/invoked completions.
+	CompletionTrigger string
 }
 
 func BuildFromDocumentPosition(
