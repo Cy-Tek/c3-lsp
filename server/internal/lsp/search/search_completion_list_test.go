@@ -121,6 +121,73 @@ fn void process_input()
 	assert.Contains(t, labels, "Event.requests_quit")
 }
 
+func TestLexicalReceiverIndexableForBareAccess_resolves_unqualified_global_receiver_type(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("renderer.c3", `module sdl3;
+
+typedef Renderer = void;
+
+fn void Renderer.destroy(&self) {}`)
+	source, position := parseBodyWithCursor(`module app;
+import sdl3;
+
+Renderer* renderer;
+
+fn void? render()
+{
+	renderer.|||
+}`)
+	state.registerDoc("app.c3", source)
+	doc := state.GetDoc("app.c3")
+	symbolInPosition := doc.SourceCode.SymbolInPosition(
+		position.RewindCharacter(),
+		state.state.GetUnitModulesByDoc(doc.URI),
+	)
+	search := NewSearchWithoutLog()
+
+	result := search.lexicalReceiverIndexableForBareAccess(&doc, position, &state.state, symbolInPosition)
+	methods := state.state.SearchReceiverMethods("Renderer", "")
+
+	require.True(t, result.IsSome())
+	assert.Equal(t, "sdl3::Renderer", result.Get().GetFQN())
+	require.NotEmpty(t, methods)
+	assert.Equal(t, "Renderer.destroy", methods[0].GetName())
+}
+
+func TestBuildCompletionList_bare_dot_global_pointer_variable_suggests_receiver_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("renderer.c3", `module sdl3;
+
+typedef Renderer = void;
+
+fn void Renderer.destroy(&self) {}
+fn void? Renderer.set_draw_color(&self, int r, int g, int b, int a = 255) {}`)
+	source, position := parseBodyWithCursor(`module app;
+import sdl3;
+
+Renderer* renderer;
+
+fn void? render()
+{
+	renderer.|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	)
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "Renderer.destroy")
+	assert.Contains(t, labels, "Renderer.set_draw_color")
+}
+
 func TestContainingFunctionRange_falls_back_to_text_for_bare_dot_after_control_flow_parse_collapse(t *testing.T) {
 	state := NewTestState()
 	source, position := parseBodyWithCursor(`module app;

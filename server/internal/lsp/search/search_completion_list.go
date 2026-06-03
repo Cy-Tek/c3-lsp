@@ -444,7 +444,18 @@ func (s *Search) buildScopedMethodCompletionsWithContext(
 			}
 
 			scopedModule, ok := lookupContext.visibleModules[fn.GetModuleString()]
-			if !ok || (scopedModule.isForeignModule && fn.IsPrivate()) || !methodReceiverMatchesType(fn, parentType) {
+			if !methodReceiverMatchesType(fn, parentType) {
+				continue
+			}
+			if !ok {
+				// Bare-dot recovery can resolve a receiver type even when the
+				// incomplete expression collapses the parsed import/module range used
+				// for visibleModules. If the method is a public receiver method for the
+				// already-resolved type, keep it rather than returning no completion.
+				if fn.IsPrivate() {
+					continue
+				}
+			} else if scopedModule.isForeignModule && fn.IsPrivate() {
 				continue
 			}
 
@@ -491,6 +502,49 @@ func methodReceiverMatchesType(fn *symbols.Function, parentType symbols.Indexabl
 	return functionModule.IsImplicitlyImported(parentModule)
 }
 
+// buildLexicalBareDotCompletionItems returns member/method completions for a
+// receiver recovered from raw text when the parser collapses an incomplete
+// `receiver.` expression.
+func (s *Search) buildLexicalBareDotCompletionItems(
+	doc *document.Document,
+	position symbols.Position,
+	state *l.ProjectState,
+	symbolInPosition sourcecode.Word,
+) []protocol.CompletionItem {
+	lexicalReceiver := s.lexicalReceiverIndexableForBareAccess(doc, position, state, symbolInPosition)
+	if lexicalReceiver.IsNone() {
+		return nil
+	}
+
+	parentType := lexicalReceiver.Get()
+	methodLookup := newMethodCompletionLookupContext(s, state, doc.URI, position)
+	items := []protocol.CompletionItem{}
+
+	switch typedParent := parentType.(type) {
+	case *symbols.Def:
+		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
+	case *symbols.Struct:
+		for _, member := range typedParent.GetMembers() {
+			items = append(items, completionItemForIndexable(member))
+		}
+		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
+	case *symbols.Bitstruct:
+		for _, member := range typedParent.Members() {
+			items = append(items, completionItemForIndexable(member))
+		}
+		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
+	case *symbols.Enum:
+		for _, constant := range typedParent.GetEnumerators() {
+			items = append(items, completionItemForIndexable(constant))
+		}
+		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
+	default:
+		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
+	}
+
+	return items
+}
+
 // Returns: []CompletionItem | CompletionList | nil
 func (s *Search) BuildCompletionList(
 	ctx context.CursorContext,
@@ -533,6 +587,12 @@ func (s *Search) BuildCompletionList(
 
 	if initializerItems, isInitializerContext := s.buildInitializerCompletionItems(doc, ctx.Position, state); isInitializerContext {
 		return initializerItems
+	}
+
+	if ctx.CompletionTrigger == "." && symbolInPosition.IsSeparator() {
+		if lexicalItems := s.buildLexicalBareDotCompletionItems(doc, ctx.Position, state, symbolInPosition); len(lexicalItems) > 0 {
+			return lexicalItems
+		}
 	}
 
 	// Check if it might be a C3 language keyword
@@ -668,6 +728,16 @@ func (s *Search) BuildCompletionList(
 		// fmt.Print(prevIndexable.GetName())
 
 		switch prevIndexable.(type) {
+
+		case *symbols.Def:
+			// Opaque typedefs such as `typedef Renderer = void` are not inspectable
+			// for fields, but C3 still allows receiver-bound methods on the typedef
+			// name. Bare-dot lexical recovery may resolve directly to the typedef, so
+			// offer its scoped receiver methods here instead of falling through to an
+			// empty member list.
+			if methodsReadable {
+				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, prevIndexable, filterMembers, symbolInPosition)...)
+			}
 
 		case *symbols.Struct:
 			strukt := prevIndexable.(*symbols.Struct)

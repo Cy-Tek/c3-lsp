@@ -114,14 +114,22 @@ func lexicalReceiverTypeCandidates(typeName string, docId string, cursorPos symb
 // is a fallback for incomplete parses where the current module/import range no
 // longer contains the cursor, so currentModuleAtPosition cannot recover imports.
 func lexicalReceiverProjectQualifiedCandidates(typeName string, state *l.ProjectState) []string {
+	candidates := []string{}
 	if !strings.Contains(typeName, "::") {
-		return nil
+		for _, unitModules := range state.GetAllUnitModules() {
+			for _, module := range unitModules.Modules() {
+				modulePath := module.GetModuleString()
+				if modulePath != "" {
+					candidates = append(candidates, modulePath+"::"+typeName)
+				}
+			}
+		}
+		return candidates
 	}
 
 	firstSeparator := strings.Index(typeName, "::")
 	moduleLeaf := typeName[:firstSeparator]
 	typeSuffix := typeName[firstSeparator:]
-	candidates := []string{}
 	for _, unitModules := range state.GetAllUnitModules() {
 		for _, module := range unitModules.Modules() {
 			modulePath := module.GetModuleString()
