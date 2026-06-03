@@ -10,8 +10,20 @@ import (
 
 // C3ProjectConfig represents the relevant fields from a C3 project.json file.
 type C3ProjectConfig struct {
+	// Sources lists the project source files or directories compiled for normal
+	// targets. Entries are resolved relative to the project.json directory.
+	Sources []string `json:"sources"`
+
+	// TestSources lists source files or directories compiled for test targets.
+	// The LSP indexes them with normal sources so test files get project context.
+	TestSources []string `json:"test-sources"`
+
+	// DependencySearchPaths lists directories searched for declared .c3l
+	// dependencies, resolved relative to the project.json directory.
 	DependencySearchPaths []string `json:"dependency-search-paths"`
-	Dependencies          []string `json:"dependencies"`
+
+	// Dependencies lists .c3l library names used by this project.
+	Dependencies []string `json:"dependencies"`
 }
 
 // C3LibraryManifest represents the source-list portion of a .c3l manifest.
@@ -48,6 +60,28 @@ func ReadC3ProjectConfig(projectDir string) (*C3ProjectConfig, error) {
 	}
 
 	return &config, nil
+}
+
+// ScanProjectForC3 scans projectDir using project.json sources when available.
+//
+// C3 projects can contain stale experiments or generated files outside the
+// declared source roots. Following the project source lists keeps the LSP's
+// workspace index aligned with the compiler and prevents duplicate same-module
+// declarations from unrelated files from entering completion scope.
+func ScanProjectForC3(projectDir string) ([]string, error) {
+	config, err := ReadC3ProjectConfig(projectDir)
+	if err != nil {
+		return nil, err
+	}
+	if config == nil || (len(config.Sources) == 0 && len(config.TestSources) == 0) {
+		return ScanForC3(projectDir)
+	}
+
+	sources := make([]string, 0, len(config.Sources)+len(config.TestSources))
+	sources = append(sources, config.Sources...)
+	sources = append(sources, config.TestSources...)
+
+	return scanC3Sources(projectDir, sources)
 }
 
 // stripJSONComments removes the // and /* */ comments accepted by C3 project

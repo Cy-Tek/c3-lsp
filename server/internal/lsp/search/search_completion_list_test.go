@@ -900,7 +900,7 @@ fn void setup()
 {
 	initialize_sdl()!;
 	color_buffer.reserve((sz)window_width * window_height);
-	color_buffer|||
+	colo|||
 }`)
 		state.registerDoc("test.c3", source)
 

@@ -22,7 +22,8 @@ func TestReadC3ProjectConfig_ValidFile(t *testing.T) {
 		"langrev": "1",
 		"dependency-search-paths": ["../lib", "../.."],
 		"dependencies": ["mylib", "otherlib"],
-		"sources": ["src/**"]
+		"sources": ["src/**"],
+		"test-sources": ["test/**"]
 	}`
 	err := os.WriteFile(filepath.Join(tmpDir, "project.json"), []byte(projectJSON), 0644)
 	require.NoError(t, err)
@@ -30,6 +31,8 @@ func TestReadC3ProjectConfig_ValidFile(t *testing.T) {
 	config, err := ReadC3ProjectConfig(tmpDir)
 	assert.NoError(t, err)
 	require.NotNil(t, config)
+	assert.Equal(t, []string{"src/**"}, config.Sources)
+	assert.Equal(t, []string{"test/**"}, config.TestSources)
 	assert.Equal(t, []string{"../lib", "../.."}, config.DependencySearchPaths)
 	assert.Equal(t, []string{"mylib", "otherlib"}, config.Dependencies)
 }
@@ -219,6 +222,29 @@ func TestScanDependencyForC3_ManifestSources(t *testing.T) {
 	assert.Len(t, files, 2)
 	assert.Contains(t, files, filepath.Join(c3lDir, "mylib.c3i"))
 	assert.Contains(t, files, filepath.Join(srcDir, "api.c3"))
+}
+
+func TestScanProjectForC3_UsesProjectSources(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	testDir := filepath.Join(tmpDir, "test")
+	require.NoError(t, os.MkdirAll(srcDir, 0755))
+	require.NoError(t, os.MkdirAll(testDir, 0755))
+
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "project.json"), []byte(`{
+		"sources": ["src/**"],
+		"test-sources": ["test/**"]
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "main.c3"), []byte("module stale;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "main.c3"), []byte("module app;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(testDir, "app_test.c3"), []byte("module test;"), 0644))
+
+	files, err := ScanProjectForC3(tmpDir)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{
+		filepath.Join(srcDir, "main.c3"),
+		filepath.Join(testDir, "app_test.c3"),
+	}, files)
 }
 
 func TestScanDependencyForC3_NoManifestFallsBackToTopLevel(t *testing.T) {

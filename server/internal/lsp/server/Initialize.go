@@ -77,8 +77,10 @@ func (h *Server) indexWorkspace() {
 	path := h.state.GetProjectRootURI()
 	canonicalPath := fs.GetCanonicalPath(path)
 
-	// Index workspace source files
-	files, _ := fs.ScanForC3(canonicalPath)
+	// Index workspace source files using project.json source globs when present
+	// so stale or experimental files outside the C3 build graph do not pollute
+	// same-module completion scope.
+	files, _ := fs.ScanProjectForC3(canonicalPath)
 	for _, filePath := range files {
 		content, _ := os.ReadFile(filePath)
 		doc := document.NewDocumentFromString(filePath, string(content))

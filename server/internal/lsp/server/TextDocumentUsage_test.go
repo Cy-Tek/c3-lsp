@@ -1,6 +1,8 @@
 package server
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,6 +17,52 @@ import (
 	"github.com/tliron/commonlog"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
+
+func TestWorkspaceIndexUsesProjectSourcesForCompletionScope(t *testing.T) {
+	server := newUsageTestServer(t)
+	projectDir := t.TempDir()
+	srcDir := filepath.Join(projectDir, "src")
+	require.NoError(t, os.MkdirAll(srcDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(projectDir, "project.json"), []byte(`{
+		"sources": ["src/**"]
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(projectDir, "main.c3"), []byte(`module gfx;
+
+struct ColorBuffer {}
+ColorBuffer color_buffer;
+`), 0644))
+
+	source, position := parseUsageBodyWithCursor(`module gfx;
+
+struct ColorBuffer {}
+ColorBuffer color_buffer;
+
+fn void setup()
+{
+	colo|||
+}`)
+	srcMainPath := filepath.Join(srcDir, "main.c3")
+	require.NoError(t, os.WriteFile(srcMainPath, []byte(source), 0644))
+
+	server.state.SetProjectRootURI(projectDir)
+	server.indexWorkspace()
+
+	completions, err := server.TextDocumentCompletion(nil, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + srcMainPath},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+	require.NoError(t, err)
+
+	matches := 0
+	for _, item := range completions.([]protocol.CompletionItem) {
+		if item.Label == "color_buffer" {
+			matches++
+		}
+	}
+	assert.Equal(t, 1, matches, "completions: %#v", completions)
+}
 
 func TestTextDocumentDocumentHighlightReturnsSameDocumentOccurrences(t *testing.T) {
 	server := newUsageTestServer(t)
