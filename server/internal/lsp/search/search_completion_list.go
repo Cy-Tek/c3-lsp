@@ -587,24 +587,40 @@ func (s *Search) BuildCompletionList(
 		// We need to limit the search to subtypes of parent token
 		// Let's find parent token
 
-		searchParams := sp.BuildSearchBySymbolUnderCursor(
-			doc,
-			*state.GetUnitModulesByDoc(doc.URI),
-			symbolInPosition.PrevAccessPath().TextRange().End.RewindCharacter(),
-		)
+		var methodLookup *methodCompletionLookupContext
+		var searchParams sp.SearchParams
+		membersReadable := false
+		fromDistinct := NotFromDistinct
+		initialItems := []protocol.CompletionItem{}
+		prevIndexableOption := option.None[symbols.Indexable]()
 
-		//	searchParams.scopeMode = AnyPosition
+		if ctx.CompletionTrigger == "." && symbolInPosition.IsSeparator() {
+			if lexicalReceiver := s.lexicalReceiverIndexableForBareAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
+				prevIndexableOption = lexicalReceiver
+			}
+		}
 
-		methodLookup := newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
-		membersReadable, fromDistinct, initialItems, prevIndexableOption := s.findParentTypeWithCompletions(
-			filterMembers,
-			symbolInPosition,
-			searchParams,
-			state,
-			ctx.Position,
-			methodLookup,
-			FindDebugger{depth: 0, enabled: true},
-		)
+		if prevIndexableOption.IsNone() {
+			searchParams = sp.BuildSearchBySymbolUnderCursor(
+				doc,
+				*state.GetUnitModulesByDoc(doc.URI),
+				symbolInPosition.PrevAccessPath().TextRange().End.RewindCharacter(),
+			)
+
+			//	searchParams.scopeMode = AnyPosition
+			methodLookup = newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
+			membersReadable, fromDistinct, initialItems, prevIndexableOption = s.findParentTypeWithCompletions(
+				filterMembers,
+				symbolInPosition,
+				searchParams,
+				state,
+				ctx.Position,
+				methodLookup,
+				FindDebugger{depth: 0, enabled: true},
+			)
+		} else {
+			methodLookup = newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
+		}
 
 		items = append(items, initialItems...)
 

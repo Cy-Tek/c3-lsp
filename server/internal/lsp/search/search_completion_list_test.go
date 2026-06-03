@@ -56,6 +56,71 @@ func CompleteAtCursor(body string) []protocol.CompletionItem {
 		&state.state)
 }
 
+func TestLexicalReceiverTypeForBareAccess_finds_local_declared_before_bare_dot_after_control_flow(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+import event;
+
+fn void process_input()
+{
+	event::Event e;
+	while (true) {
+		if (e.requests_quit()) {
+			return;
+		}
+		e.|||
+	}
+}`)
+	doc := document.NewDocument("app.c3", source)
+
+	result := lexicalReceiverTypeForBareAccess(&doc, position, "e")
+
+	require.True(t, result.IsSome())
+	assert.Equal(t, "event::Event", result.Get())
+}
+
+func TestBuildCompletionList_bare_dot_after_if_uses_lexical_receiver_fallback(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("event.c3", `module sdl3::event;
+
+struct Event {
+	int type;
+}
+
+fn bool Event.requests_quit(&self)
+{
+	return false;
+}`)
+	source, position := parseBodyWithCursor(`module app;
+import sdl3::event;
+
+fn void process_input()
+{
+	event::Event e;
+	while (true) {
+		if (e.requests_quit()) {
+			return;
+		}
+		e.|||
+	}
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	)
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, lexicalReceiverTypeCandidates("event::Event", "app.c3", position, &state.state), "sdl3::event::Event")
+	assert.Contains(t, labels, "type")
+	assert.Contains(t, labels, "Event.requests_quit")
+}
+
 func TestBuildCompletionList_is_safe_past_end_of_file(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
