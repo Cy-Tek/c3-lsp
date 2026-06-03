@@ -102,7 +102,7 @@ int value = 1;
 	assert.Empty(t, s.GetUsageIndex().OccurrencesNamed("value"))
 }
 
-func TestProjectStateRefreshDocumentIdentifiersRequeuesLoadedUsageCandidates(t *testing.T) {
+func TestProjectStateRefreshDocumentIdentifiersKeepsResolvedUsageCandidatesWhenDeclarationSurfaceIsStable(t *testing.T) {
 	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
 	p := parser.NewParser(commonlog.MockLogger{})
 	first := document.NewDocument("first.c3", `module app;
@@ -111,9 +111,13 @@ int value = 1;
 `)
 	second := document.NewDocument("second.c3", `module app;
 
-int other = 1;
+fn void other()
+{
+	int body_only = 1;
+}
 `)
 	s.RefreshDocumentIdentifiers(&first, &p)
+	s.RefreshDocumentIdentifiers(&second, &p)
 	resolved := s.GetUsageIndex().ResolvedInDocument("first.c3")
 	resolved = append(resolved, usage.Occurrence{
 		Symbol: usage.SymbolKey{
@@ -129,7 +133,51 @@ int other = 1;
 	s.GetUsageIndex().ReplaceDocument("first.c3", resolved)
 	assert.Empty(t, s.GetUsageIndex().UnresolvedInDocument("first.c3"))
 
+	secondBodyOnlyChange := document.NewDocument("second.c3", `module app;
+
+fn void other()
+{
+	int body_only = 2;
+}
+`)
+	s.RefreshDocumentIdentifiers(&secondBodyOnlyChange, &p)
+
+	assert.Empty(t, s.GetUsageIndex().UnresolvedInDocument("first.c3"))
+}
+
+func TestProjectStateRefreshDocumentIdentifiersRequeuesLoadedUsageCandidatesWhenDeclarationSurfaceChanges(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+	first := document.NewDocument("first.c3", `module app;
+
+int value = 1;
+`)
+	second := document.NewDocument("second.c3", `module app;
+
+int other = 1;
+`)
+	s.RefreshDocumentIdentifiers(&first, &p)
 	s.RefreshDocumentIdentifiers(&second, &p)
+	resolved := s.GetUsageIndex().ResolvedInDocument("first.c3")
+	resolved = append(resolved, usage.Occurrence{
+		Symbol: usage.SymbolKey{
+			Name:        "value",
+			DocumentURI: "first.c3",
+			IDRange:     symbols.NewRange(2, 4, 2, 9),
+		},
+		DocID:      "first.c3",
+		Range:      symbols.NewRange(2, 4, 2, 9),
+		Role:       usage.ValueReference,
+		IsResolved: true,
+	})
+	s.GetUsageIndex().ReplaceDocument("first.c3", resolved)
+	assert.Empty(t, s.GetUsageIndex().UnresolvedInDocument("first.c3"))
+
+	secondDeclarationChange := document.NewDocument("second.c3", `module app;
+
+int renamed_other = 1;
+`)
+	s.RefreshDocumentIdentifiers(&secondDeclarationChange, &p)
 
 	assert.NotEmpty(t, s.GetUsageIndex().UnresolvedInDocument("first.c3"))
 }

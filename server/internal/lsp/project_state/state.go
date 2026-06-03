@@ -2,6 +2,7 @@ package project_state
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -25,6 +26,7 @@ type ProjectState struct {
 	fqnIndex            *trie.Trie                 // Fast lookup index - trie-based Full Qualified Name search (module::symbol)
 	receiverMethodIndex *receiverMethodIndex       // Fast lookup index for receiver-bound methods used by member completion
 	usageIndex          *usage.Index               // Fast lookup index for declarations and resolved usage occurrences
+	declarationSurfaces map[string]string          // Stable declaration fingerprint per document for lazy usage-reference invalidation
 
 	diagnostics map[string][]protocol.Diagnostic
 
@@ -42,6 +44,7 @@ func NewProjectState(logger commonlog.Logger, languageVersion option.Option[stri
 		fqnIndex:            trie.NewTrie(),
 		receiverMethodIndex: newReceiverMethodIndex(),
 		usageIndex:          usage.NewIndex(),
+		declarationSurfaces: make(map[string]string),
 		diagnostics:         make(map[string][]protocol.Diagnostic),
 		documentLocks:       make(map[string]*sync.Mutex),
 
@@ -138,13 +141,19 @@ func (s *ProjectState) getDocumentLock(docId string) *sync.Mutex {
 
 func (s *ProjectState) RefreshDocumentIdentifiers(doc *document.Document, parser *parser.Parser) {
 	parsedModules, pendingTypes := parser.ParseSymbols(doc)
+	declarationSurface := signatureForDeclarationSurface(parsedModules)
+	previousSurface, hadPreviousSurface := s.declarationSurfaces[doc.URI]
+	declarationSurfaceChanged := !hadPreviousSurface || previousSurface != declarationSurface
 
 	// Store elements in the state
 	s.documents.Set(doc)
 	s.symbolsTable.Register(parsedModules, pendingTypes)
 	s.indexParsedSymbols(parsedModules, doc.URI)
-	s.usageIndex.MarkResolvedReferencesDirty()
+	if declarationSurfaceChanged {
+		s.usageIndex.MarkResolvedReferencesDirty()
+	}
 	s.usageIndex.ReplaceDocument(doc.URI, usage.CollectDocumentOccurrences(doc, parsedModules))
+	s.declarationSurfaces[doc.URI] = declarationSurface
 }
 
 // BuildSpeculativeDocumentState parses doc into an isolated, read-only project
@@ -169,6 +178,7 @@ func (s *ProjectState) BuildSpeculativeDocumentState(doc *document.Document, par
 		fqnIndex:            trie.NewTrie(),
 		receiverMethodIndex: newReceiverMethodIndex(),
 		usageIndex:          usage.NewIndex(),
+		declarationSurfaces: make(map[string]string),
 		diagnostics:         make(map[string][]protocol.Diagnostic),
 		documentLocks:       make(map[string]*sync.Mutex),
 		logger:              s.logger,
@@ -190,6 +200,7 @@ func (s *ProjectState) DeleteDocument(docId string) {
 	s.fqnIndex.ClearByTag(docId)
 	s.receiverMethodIndex.ClearByDocument(docId)
 	s.usageIndex.DeleteDocument(docId)
+	delete(s.declarationSurfaces, docId)
 }
 
 func (s *ProjectState) RenameDocument(oldDocId string, newDocId string) {
@@ -198,6 +209,10 @@ func (s *ProjectState) RenameDocument(oldDocId string, newDocId string) {
 	s.receiverMethodIndex.ClearByDocument(oldDocId)
 	s.symbolsTable.RenameDocument(oldDocId, newDocId)
 	s.usageIndex.RenameDocument(oldDocId, newDocId)
+	if declarationSurface, ok := s.declarationSurfaces[oldDocId]; ok {
+		s.declarationSurfaces[newDocId] = declarationSurface
+		delete(s.declarationSurfaces, oldDocId)
+	}
 
 	x := s.symbolsTable.GetByDoc(newDocId)
 	s.indexParsedSymbols(*x, newDocId)
@@ -266,4 +281,57 @@ func (s *ProjectState) debug(message string, debugger FindDebugger) {
 	}
 
 	s.logger.Debug(fmt.Sprintf("%s %s", prep, message))
+}
+
+// signatureForDeclarationSurface returns a stable fingerprint of declarations
+// that can affect cross-document usage resolution. Function bodies and local
+// statement edits intentionally do not affect the signature, allowing didChange
+// refreshes to avoid dirtying every resolved reference when only implementation
+// text changed.
+func signatureForDeclarationSurface(parsedModules symbols_table.UnitModules) string {
+	entries := []string{}
+	for _, module := range parsedModules.Modules() {
+		moduleName := module.GetName()
+		entries = append(entries, "module:"+moduleName)
+
+		imports := append([]string(nil), module.Imports...)
+		sort.Strings(imports)
+		for _, importPath := range imports {
+			entries = append(entries, moduleName+":import:"+importPath)
+		}
+
+		for _, variable := range module.Variables {
+			entries = append(entries, moduleName+":var:"+variable.GetName()+":"+variable.GetType().String())
+		}
+		for _, enum := range module.Enums {
+			entries = append(entries, moduleName+":enum:"+enum.GetName())
+		}
+		for _, constDef := range module.ConstDefs {
+			entries = append(entries, moduleName+":constdef:"+constDef.GetName())
+		}
+		for _, fault := range module.Faults {
+			entries = append(entries, moduleName+":fault:"+fault.GetName())
+		}
+		for _, strukt := range module.Structs {
+			entries = append(entries, moduleName+":struct:"+strukt.GetName())
+		}
+		for _, bitstruct := range module.Bitstructs {
+			entries = append(entries, moduleName+":bitstruct:"+bitstruct.GetName())
+		}
+		for _, def := range module.Defs {
+			entries = append(entries, moduleName+":def:"+def.GetName())
+		}
+		for _, distinct := range module.Distincts {
+			entries = append(entries, moduleName+":distinct:"+distinct.GetName())
+		}
+		for _, interf := range module.Interfaces {
+			entries = append(entries, moduleName+":interface:"+interf.GetName())
+		}
+		for _, fun := range module.ChildrenFunctions {
+			entries = append(entries, moduleName+":fn:"+fun.GetFQN()+":"+fun.DisplaySignature(false))
+		}
+	}
+
+	sort.Strings(entries)
+	return strings.Join(entries, "\n")
 }
