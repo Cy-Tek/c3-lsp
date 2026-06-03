@@ -236,3 +236,49 @@ func TestExtractSymbols_find_variables_flag_pending_to_resolve(t *testing.T) {
 	})
 
 }
+
+func TestSymbolsTable_Register_replaces_pending_work_for_refreshed_document(t *testing.T) {
+	docId := "aDocId"
+	mod := "xx"
+	symbolsTable := NewSymbolsTable()
+
+	unitModules := NewParsedModules(&docId)
+	module := symbols.NewModuleBuilder(mod, docId).Build()
+	module.AddVariable(
+		symbols.NewVariableBuilder("value", symbols.NewTypeFromString("Ref", mod), mod, docId).Build(),
+	)
+	unitModules.modules.Set(mod, module)
+
+	pendingToResolve := NewPendingToResolve()
+	pendingToResolve.AddVariableType([]*symbols.Variable{module.Variables["value"]}, module)
+	symbolsTable.Register(unitModules, pendingToResolve)
+	symbolsTable.Register(unitModules, pendingToResolve)
+
+	assert.Equal(t, 1, len(symbolsTable.pendingToResolve.GetTypesByModule(mod)))
+}
+
+func TestSymbolsTable_Register_clears_stale_pending_work_when_document_changes(t *testing.T) {
+	docId := "aDocId"
+	mod := "xx"
+	symbolsTable := NewSymbolsTable()
+
+	unitModulesWithPending := NewParsedModules(&docId)
+	moduleWithPending := symbols.NewModuleBuilder(mod, docId).Build()
+	moduleWithPending.AddVariable(
+		symbols.NewVariableBuilder("value", symbols.NewTypeFromString("Ref", mod), mod, docId).Build(),
+	)
+	unitModulesWithPending.modules.Set(mod, moduleWithPending)
+	pendingToResolve := NewPendingToResolve()
+	pendingToResolve.AddVariableType([]*symbols.Variable{moduleWithPending.Variables["value"]}, moduleWithPending)
+	symbolsTable.Register(unitModulesWithPending, pendingToResolve)
+
+	unitModulesWithoutPending := NewParsedModules(&docId)
+	moduleWithoutPending := symbols.NewModuleBuilder(mod, docId).Build()
+	moduleWithoutPending.AddVariable(
+		symbols.NewVariableBuilder("value", symbols.NewTypeFromString("int", mod), mod, docId).Build(),
+	)
+	unitModulesWithoutPending.modules.Set(mod, moduleWithoutPending)
+	symbolsTable.Register(unitModulesWithoutPending, NewPendingToResolve())
+
+	assert.Empty(t, symbolsTable.pendingToResolve.GetTypesByModule(mod))
+}

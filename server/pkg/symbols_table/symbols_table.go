@@ -7,45 +7,59 @@ import (
 )
 
 type SymbolsTable struct {
+	// parsedModulesByDocument stores the latest parsed modules for every open or
+	// indexed document. Register replaces a document's entry on refresh so callers
+	// can treat the table as the current semantic snapshot.
 	parsedModulesByDocument map[protocol.DocumentUri]UnitModules
-	pendingToResolve        PendingToResolve
+
+	// pendingByDocument stores unresolved-type work owned by the latest parse of
+	// each document. Keeping pending work document-scoped prevents repeated
+	// didChange refreshes from appending duplicate stale work into the global
+	// resolver queue.
+	pendingByDocument map[protocol.DocumentUri]PendingToResolve
+
+	// pendingToResolve is a rebuilt aggregate view over pendingByDocument used by
+	// the resolver and tests. It is recreated on every Register/Delete/Rename so
+	// solved and unsolved entries reflect the current document generation rather
+	// than all historical edits.
+	pendingToResolve PendingToResolve
 }
 
 func NewSymbolsTable() SymbolsTable {
 	return SymbolsTable{
 		parsedModulesByDocument: make(map[protocol.DocumentUri]UnitModules),
+		pendingByDocument:       make(map[protocol.DocumentUri]PendingToResolve),
 		pendingToResolve:        NewPendingToResolve(),
 	}
 }
 
 func (st *SymbolsTable) Register(unitModules UnitModules, pendingToResolve PendingToResolve) {
-	st.parsedModulesByDocument[unitModules.DocId()] = unitModules
-
-	// Merge pendingToResolve types
-	for moduleName, types := range pendingToResolve.typesByModule {
-		st.pendingToResolve.typesByModule[moduleName] = append(
-			st.pendingToResolve.typesByModule[moduleName],
-			types...,
-		)
-	}
-
-	st.pendingToResolve.subtyptingToResolve = append(
-		st.pendingToResolve.subtyptingToResolve,
-		pendingToResolve.subtyptingToResolve...,
-	)
-
+	docId := protocol.DocumentUri(unitModules.DocId())
+	st.parsedModulesByDocument[docId] = unitModules
+	st.pendingByDocument[docId] = pendingToResolve
+	st.rebuildPendingToResolve()
 	st.resolveTypes()
 }
 
 func (st *SymbolsTable) DeleteDocument(docId string) {
-	delete(st.parsedModulesByDocument, docId)
+	documentUri := protocol.DocumentUri(docId)
+	delete(st.parsedModulesByDocument, documentUri)
+	delete(st.pendingByDocument, documentUri)
+	st.rebuildPendingToResolve()
 }
 func (st *SymbolsTable) RenameDocument(oldDocId string, newDocId string) {
-	if val, ok := st.parsedModulesByDocument[oldDocId]; ok {
+	oldDocumentUri := protocol.DocumentUri(oldDocId)
+	newDocumentUri := protocol.DocumentUri(newDocId)
+	if val, ok := st.parsedModulesByDocument[oldDocumentUri]; ok {
 		// Asignar el valor a la nueva clave
-		st.parsedModulesByDocument[newDocId] = val
+		st.parsedModulesByDocument[newDocumentUri] = val
 		// Eliminar la clave antigua
-		delete(st.parsedModulesByDocument, oldDocId)
+		delete(st.parsedModulesByDocument, oldDocumentUri)
+	}
+	if val, ok := st.pendingByDocument[oldDocumentUri]; ok {
+		st.pendingByDocument[newDocumentUri] = val
+		delete(st.pendingByDocument, oldDocumentUri)
+		st.rebuildPendingToResolve()
 	}
 }
 
@@ -70,8 +84,21 @@ func (st SymbolsTable) CloneForSpeculation() SymbolsTable {
 
 	return SymbolsTable{
 		parsedModulesByDocument: parsedModulesByDocument,
+		pendingByDocument:       make(map[protocol.DocumentUri]PendingToResolve),
 		pendingToResolve:        NewPendingToResolve(),
 	}
+}
+
+// rebuildPendingToResolve recreates the global resolver queue from the latest
+// pending work owned by each document. This keeps Register idempotent for a
+// document refresh: the refreshed document replaces its prior pending entries
+// instead of appending duplicates from previous text generations.
+func (st *SymbolsTable) rebuildPendingToResolve() {
+	pendingToResolve := NewPendingToResolve()
+	for _, documentPending := range st.pendingByDocument {
+		pendingToResolve.Merge(documentPending)
+	}
+	st.pendingToResolve = pendingToResolve
 }
 
 // Processes pending Types to resolve, searching

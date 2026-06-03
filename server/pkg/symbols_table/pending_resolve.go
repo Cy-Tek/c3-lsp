@@ -42,6 +42,17 @@ func (p *PendingToResolve) GetTypesByModule(docId string) []PendingTypeContext {
 	return p.typesByModule[docId]
 }
 
+// Merge appends pending type and subtype work from another parse result into
+// this queue. SymbolsTable uses it to rebuild a current aggregate queue from
+// document-owned pending work instead of retaining stale entries from older text
+// generations.
+func (p *PendingToResolve) Merge(other PendingToResolve) {
+	for moduleName, types := range other.typesByModule {
+		p.typesByModule[moduleName] = append(p.typesByModule[moduleName], types...)
+	}
+	p.subtyptingToResolve = append(p.subtyptingToResolve, other.subtyptingToResolve...)
+}
+
 // Setters ----------
 func (p *PendingToResolve) AddStructSubtype(strukt *symbols.Struct, types []symbols.Type) {
 	p.subtyptingToResolve = append(
