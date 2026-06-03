@@ -27,6 +27,8 @@ type ProjectState struct {
 	receiverMethodIndex *receiverMethodIndex       // Fast lookup index for receiver-bound methods used by member completion
 	usageIndex          *usage.Index               // Fast lookup index for declarations and resolved usage occurrences
 	declarationSurfaces map[string]string          // Stable declaration fingerprint per document for lazy usage-reference invalidation
+	speculativeBase     *ProjectState              // Optional immutable lookup parent for document-local speculative completion state
+	speculativeDocs     map[string]bool            // Documents shadowed by this speculative state and hidden from speculativeBase lookups
 
 	diagnostics map[string][]protocol.Diagnostic
 
@@ -77,7 +79,12 @@ func (s *ProjectState) GetAllUnitModules() map[protocol.DocumentUri]symbols_tabl
 }
 
 func (s *ProjectState) SearchByFQN(query string) []symbols.Indexable {
-	return s.fqnIndex.Search(query)
+	localResults := s.fqnIndex.Search(query)
+	if s.speculativeBase == nil {
+		return localResults
+	}
+
+	return mergeSpeculativeIndexables(localResults, s.speculativeBase.SearchByFQN(query), s.speculativeDocs)
 }
 
 // SearchReceiverMethods returns receiver-bound methods indexed for receiver and
@@ -85,7 +92,12 @@ func (s *ProjectState) SearchByFQN(query string) []symbols.Indexable {
 // receiver identifier, not a canonical resolved type ID, so callers must still
 // apply visibility and receiver-relationship checks before surfacing results.
 func (s *ProjectState) SearchReceiverMethods(receiver string, prefix string) []*symbols.Function {
-	return s.receiverMethodIndex.Search(receiver, prefix)
+	localMethods := s.receiverMethodIndex.Search(receiver, prefix)
+	if s.speculativeBase == nil {
+		return localMethods
+	}
+
+	return mergeSpeculativeReceiverMethods(localMethods, s.speculativeBase.SearchReceiverMethods(receiver, prefix), s.speculativeDocs)
 }
 
 // GetUsageIndex returns the in-memory symbol occurrence index owned by the project state.
@@ -157,9 +169,9 @@ func (s *ProjectState) RefreshDocumentIdentifiers(doc *document.Document, parser
 }
 
 // BuildSpeculativeDocumentState parses doc into an isolated, read-only project
-// state for completion recovery. It shares already parsed project modules as
-// immutable lookup data, but registers the speculative document, FQN entries,
-// and receiver-method entries only in the returned state.
+// state for completion recovery. It overlays the speculative document on top of
+// the stable project state so placeholder completion can re-index only the
+// edited document while sharing existing project indexes for all other files.
 //
 // This deliberately does not update the real document store, symbols table,
 // usage index, or pending-resolution queues. Callers use it when they need a
@@ -179,15 +191,15 @@ func (s *ProjectState) BuildSpeculativeDocumentState(doc *document.Document, par
 		receiverMethodIndex: newReceiverMethodIndex(),
 		usageIndex:          usage.NewIndex(),
 		declarationSurfaces: make(map[string]string),
+		speculativeBase:     s,
+		speculativeDocs:     map[string]bool{doc.URI: true},
 		diagnostics:         make(map[string][]protocol.Diagnostic),
 		documentLocks:       make(map[string]*sync.Mutex),
 		logger:              s.logger,
 		debugEnabled:        s.debugEnabled,
 	}
 	speculativeState.symbolsTable.Register(parsedModules, pendingTypes)
-	for docId, unitModules := range speculativeState.symbolsTable.All() {
-		speculativeState.indexParsedSymbols(unitModules, string(docId))
-	}
+	speculativeState.indexParsedSymbols(parsedModules, doc.URI)
 
 	return speculativeState
 }
@@ -281,6 +293,59 @@ func (s *ProjectState) debug(message string, debugger FindDebugger) {
 	}
 
 	s.logger.Debug(fmt.Sprintf("%s %s", prep, message))
+}
+
+// mergeSpeculativeIndexables returns local speculative results followed by base
+// results that are not shadowed by speculative document IDs. This lets a
+// speculative completion state re-index only the edited document while retaining
+// access to stable project declarations through speculativeBase.
+func mergeSpeculativeIndexables(localResults []symbols.Indexable, baseResults []symbols.Indexable, shadowedDocs map[string]bool) []symbols.Indexable {
+	if len(baseResults) == 0 {
+		return localResults
+	}
+
+	merged := make([]symbols.Indexable, 0, len(localResults)+len(baseResults))
+	seen := make(map[string]bool, len(localResults))
+	for _, result := range localResults {
+		merged = append(merged, result)
+		seen[result.GetFQN()] = true
+	}
+
+	for _, result := range baseResults {
+		if shadowedDocs[result.GetDocumentURI()] || seen[result.GetFQN()] {
+			continue
+		}
+		merged = append(merged, result)
+		seen[result.GetFQN()] = true
+	}
+
+	return merged
+}
+
+// mergeSpeculativeReceiverMethods returns local speculative receiver methods
+// followed by unshadowed base methods. It mirrors mergeSpeculativeIndexables for
+// the receiver-method index, whose values are concrete Function pointers.
+func mergeSpeculativeReceiverMethods(localMethods []*symbols.Function, baseMethods []*symbols.Function, shadowedDocs map[string]bool) []*symbols.Function {
+	if len(baseMethods) == 0 {
+		return localMethods
+	}
+
+	merged := make([]*symbols.Function, 0, len(localMethods)+len(baseMethods))
+	seen := make(map[string]bool, len(localMethods))
+	for _, method := range localMethods {
+		merged = append(merged, method)
+		seen[method.GetFQN()] = true
+	}
+
+	for _, method := range baseMethods {
+		if shadowedDocs[method.GetDocumentURI()] || seen[method.GetFQN()] {
+			continue
+		}
+		merged = append(merged, method)
+		seen[method.GetFQN()] = true
+	}
+
+	return merged
 }
 
 // signatureForDeclarationSurface returns a stable fingerprint of declarations

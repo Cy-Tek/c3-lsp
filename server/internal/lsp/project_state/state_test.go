@@ -270,6 +270,52 @@ int _z = 2;
 	assert.NotContains(t, s.GetDocument("app.c3").SourceCode.Text, "_z")
 }
 
+func TestBuildSpeculativeDocumentStateUsesDocumentLocalIndexOverlay(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+	appDoc := document.NewDocument("app.c3", `module app;
+
+int old_value;
+
+struct Thing {
+	int old_field;
+}
+
+fn void Thing.old_method(&self) {}
+`)
+	externalDoc := document.NewDocument("external.c3", `module external;
+
+int helper_value;
+
+struct Helper {
+	int field;
+}
+
+fn void Helper.assist(&self) {}
+`)
+	s.RefreshDocumentIdentifiers(&appDoc, &p)
+	s.RefreshDocumentIdentifiers(&externalDoc, &p)
+
+	speculativeDoc := document.NewDocument("app.c3", `module app;
+
+int new_value;
+
+struct Thing {
+	int new_field;
+}
+
+fn void Thing.new_method(&self) {}
+`)
+	speculativeState := s.BuildSpeculativeDocumentState(&speculativeDoc, &p)
+
+	assert.Empty(t, speculativeState.SearchByFQN("app::old_value"))
+	assert.NotEmpty(t, speculativeState.SearchByFQN("app::new_value"))
+	assert.NotEmpty(t, speculativeState.SearchByFQN("external::helper_value"))
+	assert.Empty(t, speculativeState.SearchReceiverMethods("Thing", "old"))
+	assert.Len(t, speculativeState.SearchReceiverMethods("Thing", "new"), 1)
+	assert.Len(t, speculativeState.SearchReceiverMethods("Helper", "assist"), 1)
+}
+
 func usageOccurrenceNames(occurrences []usage.Occurrence) []string {
 	names := make([]string, 0, len(occurrences))
 	for _, occurrence := range occurrences {
