@@ -5,12 +5,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // C3ProjectConfig represents the relevant fields from a C3 project.json file.
 type C3ProjectConfig struct {
 	DependencySearchPaths []string `json:"dependency-search-paths"`
 	Dependencies          []string `json:"dependencies"`
+}
+
+// C3LibraryManifest represents the source-list portion of a .c3l manifest.
+type C3LibraryManifest struct {
+	Sources []string `json:"sources"`
 }
 
 // DependencyResolution holds the result of resolving a dependency.
@@ -37,11 +43,75 @@ func ReadC3ProjectConfig(projectDir string) (*C3ProjectConfig, error) {
 	}
 
 	var config C3ProjectConfig
-	if err := json.Unmarshal(data, &config); err != nil {
+	if err := json.Unmarshal(stripJSONComments(data), &config); err != nil {
 		return nil, fmt.Errorf("error parsing project.json: %w", err)
 	}
 
 	return &config, nil
+}
+
+// stripJSONComments removes the // and /* */ comments accepted by C3 project
+// files while preserving comment-like text inside JSON strings.
+func stripJSONComments(data []byte) []byte {
+	text := string(data)
+	var out strings.Builder
+	out.Grow(len(text))
+
+	inString := false
+	escaped := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+
+		if inString {
+			out.WriteByte(ch)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+
+		if ch == '"' {
+			inString = true
+			out.WriteByte(ch)
+			continue
+		}
+
+		if ch == '/' && i+1 < len(text) {
+			next := text[i+1]
+			if next == '/' {
+				for i < len(text) && text[i] != '\n' {
+					i++
+				}
+				if i < len(text) {
+					out.WriteByte(text[i])
+				}
+				continue
+			}
+			if next == '*' {
+				i += 2
+				for i+1 < len(text) && !(text[i] == '*' && text[i+1] == '/') {
+					if text[i] == '\n' {
+						out.WriteByte('\n')
+					}
+					i++
+				}
+				i++
+				continue
+			}
+		}
+
+		out.WriteByte(ch)
+	}
+
+	return []byte(out.String())
 }
 
 // FindC3ProjectRoot searches startDir and its parents for the nearest project.json.
@@ -116,25 +186,138 @@ func ResolveDependencies(projectDir string, config *C3ProjectConfig) []Dependenc
 }
 
 // ScanDependencyForC3 scans a resolved .c3l library directory for .c3 and .c3i files.
-// It only scans the top-level directory (not recursively into target subdirectories)
-// since .c3l libraries keep their source files at the root alongside manifest.json.
+//
+// If manifest.json declares sources, the scan follows those source entries so
+// libraries that keep code under src/** are indexed the same way the C3 compiler
+// sees them. Without a manifest source list, it falls back to the historical
+// top-level scan of the .c3l directory.
 func ScanDependencyForC3(c3lPath string) ([]string, error) {
-	var files []string
-	extensions := map[string]bool{".c3": true, ".c3i": true}
+	manifest, err := readC3LibraryManifest(c3lPath)
+	if err != nil {
+		return nil, err
+	}
+	if manifest != nil && len(manifest.Sources) > 0 {
+		return scanC3Sources(c3lPath, manifest.Sources)
+	}
 
+	return scanTopLevelC3Files(c3lPath)
+}
+
+// readC3LibraryManifest reads the manifest source list for a .c3l library. It
+// returns nil when the library has no manifest so older flat libraries still use
+// the top-level fallback scanner.
+func readC3LibraryManifest(c3lPath string) (*C3LibraryManifest, error) {
+	manifestPath := filepath.Join(c3lPath, "manifest.json")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("error reading manifest.json in %s: %w", c3lPath, err)
+	}
+
+	var manifest C3LibraryManifest
+	if err := json.Unmarshal(stripJSONComments(data), &manifest); err != nil {
+		return nil, fmt.Errorf("error parsing manifest.json in %s: %w", c3lPath, err)
+	}
+
+	return &manifest, nil
+}
+
+// scanC3Sources expands a C3 source list relative to root. It supports direct
+// files, directories, and the common recursive `/**` suffix used by C3 project
+// and library manifests.
+func scanC3Sources(root string, sources []string) ([]string, error) {
+	seen := make(map[string]bool)
+	var files []string
+
+	for _, source := range sources {
+		source = filepath.Clean(source)
+		if strings.HasSuffix(source, string(filepath.Separator)+"**") || strings.HasSuffix(source, "/**") {
+			base := strings.TrimSuffix(strings.TrimSuffix(source, "/**"), string(filepath.Separator)+"**")
+			if err := appendC3FilesRecursive(filepath.Join(root, base), seen, &files); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		path := filepath.Join(root, source)
+		info, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("error checking source %s: %w", path, err)
+		}
+		if info.IsDir() {
+			if err := appendC3FilesRecursive(path, seen, &files); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		appendC3File(path, seen, &files)
+	}
+
+	return files, nil
+}
+
+// scanTopLevelC3Files scans only direct .c3/.c3i children of c3lPath. This is
+// the compatibility fallback for libraries without manifest sources.
+func scanTopLevelC3Files(c3lPath string) ([]string, error) {
+	var files []string
 	entries, err := os.ReadDir(c3lPath)
 	if err != nil {
 		return nil, fmt.Errorf("error reading .c3l directory %s: %w", c3lPath, err)
 	}
 
+	seen := make(map[string]bool)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-		if extensions[filepath.Ext(entry.Name())] {
-			files = append(files, filepath.Join(c3lPath, entry.Name()))
-		}
+		appendC3File(filepath.Join(c3lPath, entry.Name()), seen, &files)
 	}
 
 	return files, nil
+}
+
+// appendC3FilesRecursive walks root and appends each .c3/.c3i source file once.
+func appendC3FilesRecursive(root string, seen map[string]bool, files *[]string) error {
+	info, err := os.Stat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("error checking source directory %s: %w", root, err)
+	}
+	if !info.IsDir() {
+		appendC3File(root, seen, files)
+		return nil
+	}
+
+	return filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		appendC3File(path, seen, files)
+		return nil
+	})
+}
+
+// appendC3File appends path if it is a C3 source file and has not already been
+// included through another source-list entry.
+func appendC3File(path string, seen map[string]bool, files *[]string) {
+	ext := filepath.Ext(path)
+	if ext != ".c3" && ext != ".c3i" {
+		return
+	}
+	clean := filepath.Clean(path)
+	if seen[clean] {
+		return
+	}
+	seen[clean] = true
+	*files = append(*files, clean)
 }

@@ -34,6 +34,24 @@ func TestReadC3ProjectConfig_ValidFile(t *testing.T) {
 	assert.Equal(t, []string{"mylib", "otherlib"}, config.Dependencies)
 }
 
+func TestReadC3ProjectConfig_AllowsC3StyleComments(t *testing.T) {
+	tmpDir := t.TempDir()
+	projectJSON := `{
+		// C3 project files commonly include line comments.
+		"dependency-search-paths": ["../lib"],
+		"dependencies": ["mylib"], /* and block comments */
+		"authors": ["https://example.com//not-a-comment"]
+	}`
+	err := os.WriteFile(filepath.Join(tmpDir, "project.json"), []byte(projectJSON), 0644)
+	require.NoError(t, err)
+
+	config, err := ReadC3ProjectConfig(tmpDir)
+	assert.NoError(t, err)
+	require.NotNil(t, config)
+	assert.Equal(t, []string{"../lib"}, config.DependencySearchPaths)
+	assert.Equal(t, []string{"mylib"}, config.Dependencies)
+}
+
 func TestReadC3ProjectConfig_NoDependencies(t *testing.T) {
 	tmpDir := t.TempDir()
 	projectJSON := `{
@@ -181,18 +199,39 @@ func TestResolveDependencies_AbsoluteSearchPath(t *testing.T) {
 	assert.Equal(t, libDir, results[0].Path)
 }
 
-func TestScanDependencyForC3(t *testing.T) {
+func TestScanDependencyForC3_ManifestSources(t *testing.T) {
+	tmpDir := t.TempDir()
+	c3lDir := filepath.Join(tmpDir, "mylib.c3l")
+	srcDir := filepath.Join(c3lDir, "src", "mylib", "nested")
+	require.NoError(t, os.MkdirAll(srcDir, 0755))
+
+	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "manifest.json"), []byte(`{
+		// Real .c3l manifests use recursive source globs.
+		"sources": ["src/**", "mylib.c3i"]
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "mylib.c3i"), []byte("module mylib;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "api.c3"), []byte("module mylib::nested;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "top_level_ignored.c3"), []byte("module ignored;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "not_c3.txt"), []byte("ignored"), 0644))
+
+	files, err := ScanDependencyForC3(c3lDir)
+	assert.NoError(t, err)
+	assert.Len(t, files, 2)
+	assert.Contains(t, files, filepath.Join(c3lDir, "mylib.c3i"))
+	assert.Contains(t, files, filepath.Join(srcDir, "api.c3"))
+}
+
+func TestScanDependencyForC3_NoManifestFallsBackToTopLevel(t *testing.T) {
 	tmpDir := t.TempDir()
 	c3lDir := filepath.Join(tmpDir, "mylib.c3l")
 	require.NoError(t, os.MkdirAll(c3lDir, 0755))
 
 	// Create various files
-	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "manifest.json"), []byte("{}"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "types.c3"), []byte("module mylib;"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "api.c3i"), []byte("module mylib;"), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "stubs.c"), []byte("// c code"), 0644))
 
-	// Create a subdirectory (should not be scanned)
+	// Create a subdirectory (should not be scanned by fallback mode)
 	subDir := filepath.Join(c3lDir, "linux-x64")
 	require.NoError(t, os.MkdirAll(subDir, 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(subDir, "platform.c3"), []byte("module mylib;"), 0644))
