@@ -883,6 +883,7 @@ func (s *Search) BuildCompletionList(
 		// Search symbols loadable in module located in position
 		scopeSymbols := s.findSymbolsInScope(params, state)
 		currentModule := currentModuleAtPosition(doc.URI, ctx.Position, state)
+		seenModuleCompletionLabels := make(map[string]bool)
 
 		for _, storedIdentifier := range scopeSymbols {
 			completionLabel := storedIdentifier.GetName()
@@ -896,6 +897,11 @@ func (s *Search) BuildCompletionList(
 			}
 
 			if storedIdentifier.GetKind() == protocol.CompletionItemKindModule {
+				if seenModuleCompletionLabels[completionLabel] {
+					continue
+				}
+				seenModuleCompletionLabels[completionLabel] = true
+
 				/*fullSymbolAtCursor, _ := doc.SymbolBeforeCursor(
 					symbols.Position{
 						Line:      uint(position.Line),

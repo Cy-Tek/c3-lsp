@@ -3313,6 +3313,67 @@ func TestBuildCompletionList_module_path_includes_exact_members_and_child_module
 	assert.Contains(t, labels["sdl3::window_flags"], protocol.CompletionItemKindModule)
 }
 
+func TestBuildCompletionList_deduplicates_imported_parent_module_completion(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3i",
+		`module sdl3;
+
+		def Window = void;`,
+	)
+	state.registerDoc(
+		"core.c3",
+		`module sdl3;
+
+		fn void quit() {}`,
+	)
+	state.registerDoc(
+		"color.c3",
+		`module sdl3;
+
+		struct Color {}`,
+	)
+	state.registerDoc(
+		"event.c3",
+		`module sdl3::event;
+
+		struct Event {}`,
+	)
+	state.registerDoc(
+		"window_flags.c3",
+		`module sdl3::window_flags;
+
+		bitstruct WindowFlags : ulong {
+			bool borderless : 4;
+		}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+	import sdl3;
+	import sdl3::event;
+	import sdl3::window_flags;
+
+	fn void main() {
+		sdl3|||
+	}`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Equal(t, []protocol.CompletionItemKind{protocol.CompletionItemKindModule}, labels["sdl3"], "expected one parent module completion, got: %v", completionList)
+	assert.Contains(t, labels, "sdl3::event", "expected child module completion, got: %v", completionList)
+	assert.Contains(t, labels, "sdl3::window_flags", "expected child module completion, got: %v", completionList)
+}
+
 func TestBuildCompletionList_module_path_prefix_filters_exact_members(t *testing.T) {
 	completionList, labels := buildSDLModulePathCompletionFixture(t, `module app;
 	import sdl3;
