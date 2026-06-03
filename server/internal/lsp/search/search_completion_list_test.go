@@ -857,6 +857,71 @@ func TestBuildCompletionList(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
 
+	t.Run("Should suggest global variable only once when completing in a function", func(t *testing.T) {
+		source, position := parseBodyWithCursor(`module gfx;
+
+import std::io;
+import std::collections::list;
+import sdl3;
+import sdl3::event;
+import sdl3::init_flags;
+import sdl3::window_flags;
+import sdl3::keycode;
+
+Window* window;
+Renderer* renderer;
+bool is_running;
+int window_width  = 800;
+int window_height = 600;
+
+struct ColorBuffer {
+	List{uint} buffer;
+}
+
+fn void ColorBuffer.reserve(&self, sz capacity) @inline => self.buffer.reserve(capacity);
+fn void ColorBuffer.free(&self) @inline => self.buffer.free();
+
+ColorBuffer color_buffer = { .buffer = list::ONHEAP{uint} };
+
+faultdef SDL_RENDER_INIT_FAILED;
+
+fn void? initialize_sdl() {
+	window = sdl3::create_window(
+		"Graphics Programming from Scratch",
+		800,
+		600,
+		{ .borderless }
+	)!;
+
+	renderer = sdl3::create_renderer(window)!;
+}
+
+fn void setup()
+{
+	initialize_sdl()!;
+	color_buffer.reserve((sz)window_width * window_height);
+	color_buffer|||
+}`)
+		state.registerDoc("test.c3", source)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "test.c3",
+			},
+			&state.state,
+		))
+
+		matches := 0
+		for _, item := range completionList {
+			if item.Label == "color_buffer" {
+				matches++
+			}
+		}
+
+		assert.Equal(t, 1, matches, "completion list: %#v", completionList)
+	})
+
 	t.Run("Should suggest variable names defined in module", func(t *testing.T) {
 		source := `
 		int? variable = 3;
