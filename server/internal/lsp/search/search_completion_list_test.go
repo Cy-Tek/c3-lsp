@@ -3837,6 +3837,126 @@ fn void render() {
 	assert.Contains(t, labels["Renderer.clear"], protocol.CompletionItemKindMethod)
 }
 
+func TestBuildCompletionList_receiverMethodIndexFiltersUnimportedMethodModule(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("lib.c3", `module lib;
+struct Thing { int value; }
+fn void Thing.visible(Thing* self) {}`)
+	state.registerDoc("other.c3", `module other;
+import lib;
+fn void Thing.hidden(Thing* self) {}`)
+
+	appSource, position := parseBodyWithCursor(`module app;
+import lib;
+
+fn void main() {
+	Thing thing;
+	thing.|||;
+}`)
+	state.registerDoc("app.c3", appSource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "app.c3"},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+	assert.Contains(t, labels, "Thing.visible")
+	assert.NotContains(t, labels, "Thing.hidden")
+}
+
+func TestBuildCompletionList_receiverMethodIndexHidesForeignPrivateMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("lib.c3", `module lib;
+struct Thing { int value; }
+fn void Thing.public_method(Thing* self) {}
+fn void Thing.private_method(Thing* self) @private {}`)
+
+	appSource, position := parseBodyWithCursor(`module app;
+import lib;
+
+fn void main() {
+	Thing thing;
+	thing.|||;
+}`)
+	state.registerDoc("app.c3", appSource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "app.c3"},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+	assert.Contains(t, labels, "Thing.public_method")
+	assert.NotContains(t, labels, "Thing.private_method")
+}
+
+func TestBuildCompletionList_receiverMethodIndexShowsSameModulePrivateMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("lib.c3", `module lib;
+struct Thing { int value; }
+fn void Thing.private_method(Thing* self) @private {}`)
+
+	appSource, position := parseBodyWithCursor(`module lib;
+
+fn void main() {
+	Thing thing;
+	thing.|||;
+}`)
+	state.registerDoc("app.c3", appSource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "app.c3"},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+	assert.Contains(t, labels, "Thing.private_method")
+}
+
+func TestBuildCompletionList_bareDotPlaceholderDoesNotMutateProjectState(t *testing.T) {
+	state := NewTestState()
+	appSource, position := parseBodyWithCursor(`module app;
+
+struct Pool { int value; }
+fn void Pool.clean(Pool* self) {}
+
+fn void main() {
+	Pool pool;
+	pool.|||
+}`)
+	state.registerDoc("app.c3", appSource)
+	originalSource := state.state.GetDocument("app.c3").SourceCode.Text
+	beforeMethods := state.state.SearchReceiverMethods("Pool", "clean")
+	require.Len(t, beforeMethods, 1)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "app.c3"},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "value", "Pool.clean")
+	assert.Equal(t, originalSource, state.state.GetDocument("app.c3").SourceCode.Text)
+	assert.NotContains(t, state.state.GetDocument("app.c3").SourceCode.Text, "_z")
+	afterMethods := state.state.SearchReceiverMethods("Pool", "clean")
+	if assert.Len(t, afterMethods, 1) {
+		assert.Equal(t, beforeMethods[0].GetFQN(), afterMethods[0].GetFQN())
+	}
+}
+
+func TestPatchBrokenSeparatorsInRangeOnlyPatchesContainingRange(t *testing.T) {
+	source := "module app;\nfn void first() {\n	a.\n}\nfn void second() {\n	b.\n}\n"
+	secondRange := symbols.NewRange(4, 0, 6, 1)
+	cursorOffset := strings.Index(source, "b.") + len("b.")
+
+	modified, _, ok := patchBrokenSeparatorsInRange(source, secondRange, cursorOffset)
+
+	require.True(t, ok)
+	assert.Contains(t, modified, "	a.\n")
+	assert.Contains(t, modified, "	b._z;\n")
+}
+
 func TestBuildCompletionList_struct_bare_dot_various_contexts(t *testing.T) {
 	// Test dot-completion in every common context where a user might type "c."
 	// without a semicolon yet (the realistic "typing" scenario).

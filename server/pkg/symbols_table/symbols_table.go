@@ -58,6 +58,22 @@ func (st SymbolsTable) All() map[protocol.DocumentUri]UnitModules {
 	return st.parsedModulesByDocument
 }
 
+// CloneForSpeculation returns a shallow copy of the parsed module map with a
+// fresh pending-resolution queue. Completion-time speculative parses register
+// temporary symbols into this clone so unresolved-type bookkeeping from the
+// placeholder source cannot leak into the real project symbols table.
+func (st SymbolsTable) CloneForSpeculation() SymbolsTable {
+	parsedModulesByDocument := make(map[protocol.DocumentUri]UnitModules, len(st.parsedModulesByDocument))
+	for docId, unitModules := range st.parsedModulesByDocument {
+		parsedModulesByDocument[docId] = unitModules
+	}
+
+	return SymbolsTable{
+		parsedModulesByDocument: parsedModulesByDocument,
+		pendingToResolve:        NewPendingToResolve(),
+	}
+}
+
 // Processes pending Types to resolve, searching
 func (st *SymbolsTable) resolveTypes() {
 

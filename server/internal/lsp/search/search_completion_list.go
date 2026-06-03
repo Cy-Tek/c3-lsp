@@ -358,34 +358,114 @@ func (s *Search) BuildScopedMethodCompletions(
 	filterMembers bool,
 	symbolToSearch sourcecode.Word,
 ) []protocol.CompletionItem {
+	lookupContext := newMethodCompletionLookupContext(s, state, docId, position)
+	return s.buildScopedMethodCompletionsWithContext(lookupContext, parentType, filterMembers, symbolToSearch)
+}
+
+// methodCompletionLookupContext holds method-completion facts that are stable
+// within one completion request. Distinct-chain completion can ask for receiver
+// methods at several levels; caching visible modules and indexed receiver hits
+// avoids recomputing the same scope and trie/index queries for every distinct.
+type methodCompletionLookupContext struct {
+	// state is the read-only project state queried for receiver-index hits during
+	// this completion request. It may be either the real state or an isolated
+	// speculative state produced by placeholder recovery.
+	state *l.ProjectState
+
+	// visibleModules records the module/private visibility envelope at the cursor
+	// so indexed receiver methods can be filtered without materializing every
+	// visible symbol from every visible module.
+	visibleModules map[string]scopedCompletionModule
+
+	// methodCache memoizes receiver+prefix index queries within a single request,
+	// especially for distinct chains that ask for methods on several related
+	// receiver types.
+	methodCache map[string][]*symbols.Function
+}
+
+// newMethodCompletionLookupContext builds the per-request lookup context used by
+// member completion. It materializes only module visibility metadata, not all
+// visible symbols, so receiver-method completion can stay indexed and cheap.
+func newMethodCompletionLookupContext(search *Search, state *l.ProjectState, docId string, position symbols.Position) *methodCompletionLookupContext {
+	visibleModules := make(map[string]scopedCompletionModule)
+	for _, scopedModule := range search.findModulesInCompletionScope(FindSymbolsParams{
+		docId:              docId,
+		scopedToModulePath: option.None[symbols.ModulePath](),
+		position:           option.Some(position),
+	}, state) {
+		if scopedModule.moduleOnly {
+			continue
+		}
+		visibleModules[scopedModule.module.GetModuleString()] = scopedModule
+	}
+
+	return &methodCompletionLookupContext{
+		state:          state,
+		visibleModules: visibleModules,
+		methodCache:    make(map[string][]*symbols.Function),
+	}
+}
+
+// receiverMethods returns indexed receiver methods for receiver and prefix,
+// memoized for the lifetime of the completion request.
+func (ctx *methodCompletionLookupContext) receiverMethods(receiver string, prefix string) []*symbols.Function {
+	cacheKey := receiver + "\x00" + prefix
+	if methods, ok := ctx.methodCache[cacheKey]; ok {
+		return methods
+	}
+
+	methods := ctx.state.SearchReceiverMethods(receiver, prefix)
+	ctx.methodCache[cacheKey] = methods
+	return methods
+}
+
+// buildScopedMethodCompletionsWithContext converts indexed receiver methods
+// into LSP completion items after applying the visible-module, private-symbol,
+// and receiver-relationship checks for the current completion request.
+func (s *Search) buildScopedMethodCompletionsWithContext(
+	lookupContext *methodCompletionLookupContext,
+	parentType symbols.Indexable,
+	filterMembers bool,
+	symbolToSearch sourcecode.Word,
+) []protocol.CompletionItem {
 	var items []protocol.CompletionItem
 	seen := make(map[string]bool)
 
 	replacementRange := methodCompletionReplacementRange(symbolToSearch)
+	prefix := ""
+	if filterMembers {
+		prefix = symbolToSearch.Text()
+	}
 
-	scopeSymbols := s.findSymbolsInScope(FindSymbolsParams{
-		docId:              docId,
-		scopedToModulePath: option.None[symbols.ModulePath](),
-		position:           option.Some(position),
-	}, state)
+	for _, receiver := range methodReceiverQueryNames(parentType) {
+		for _, fn := range lookupContext.receiverMethods(receiver, prefix) {
+			if seen[fn.GetFQN()] {
+				continue
+			}
 
-	for _, idx := range scopeSymbols {
-		fn, success := idx.(*symbols.Function)
-		if !success || !methodReceiverMatchesType(fn, parentType) {
-			continue
-		}
-		if filterMembers && !strings.HasPrefix(fn.GetMethodName(), symbolToSearch.Text()) {
-			continue
-		}
-		if seen[fn.GetFQN()] {
-			continue
-		}
-		seen[fn.GetFQN()] = true
+			scopedModule, ok := lookupContext.visibleModules[fn.GetModuleString()]
+			if !ok || (scopedModule.isForeignModule && fn.IsPrivate()) || !methodReceiverMatchesType(fn, parentType) {
+				continue
+			}
 
-		items = append(items, completionItemForMethod(fn, replacementRange))
+			seen[fn.GetFQN()] = true
+			items = append(items, completionItemForMethod(fn, replacementRange))
+		}
 	}
 
 	return items
+}
+
+// methodReceiverQueryNames returns the receiver identifiers worth querying from
+// ProjectState's receiver-method index for parentType. Methods may be declared
+// with either a leaf receiver name (`Thing.method`) or a qualified receiver name
+// (`app::Thing.method`), so completion queries both forms when they differ.
+func methodReceiverQueryNames(parentType symbols.Indexable) []string {
+	names := []string{parentType.GetName()}
+	if fqn := parentType.GetFQN(); fqn != "" && fqn != parentType.GetName() {
+		names = append(names, fqn)
+	}
+	return names
 }
 
 // methodReceiverMatchesType reports whether fn is an extension method for
@@ -515,12 +595,14 @@ func (s *Search) BuildCompletionList(
 
 		//	searchParams.scopeMode = AnyPosition
 
+		methodLookup := newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
 		membersReadable, fromDistinct, initialItems, prevIndexableOption := s.findParentTypeWithCompletions(
 			filterMembers,
 			symbolInPosition,
 			searchParams,
 			state,
 			ctx.Position,
+			methodLookup,
 			FindDebugger{depth: 0, enabled: true},
 		)
 
@@ -533,25 +615,27 @@ func (s *Search) BuildCompletionList(
 			// which causes local variable declarations to be lost from the function body.
 			//
 			// Work around this by inserting a placeholder identifier at the cursor
-			// position, re-parsing the document temporarily, and retrying the search.
-			placeholderDoc, placeholderSymbol, cleanup := s.retryWithPlaceholder(doc, ctx.Position, state)
-			if placeholderDoc != nil {
-				defer cleanup()
+			// position in an isolated speculative state and retrying the search.
+			placeholderDoc, placeholderSymbol, speculativeState := s.retryWithPlaceholder(doc, ctx.Position, state)
+			if placeholderDoc != nil && speculativeState != nil {
+				placeholderMethodLookup := newMethodCompletionLookupContext(s, speculativeState, doc.URI, ctx.Position)
 
 				searchParams = sp.BuildSearchBySymbolUnderCursor(
 					placeholderDoc,
-					*state.GetUnitModulesByDoc(doc.URI),
+					*speculativeState.GetUnitModulesByDoc(doc.URI),
 					placeholderSymbol.PrevAccessPath().TextRange().End.RewindCharacter(),
 				)
 				membersReadable, fromDistinct, initialItems, prevIndexableOption = s.findParentTypeWithCompletions(
 					false,
 					placeholderSymbol,
 					searchParams,
-					state,
+					speculativeState,
 					ctx.Position,
+					placeholderMethodLookup,
 					FindDebugger{depth: 0, enabled: true},
 				)
 				items = append(items, initialItems...)
+				methodLookup = placeholderMethodLookup
 			}
 		}
 
@@ -587,7 +671,7 @@ func (s *Search) BuildCompletionList(
 			// If this struct was the base type of a non-inline distinct variable,
 			// do not suggest its methods, as they cannot be accessed
 			if methodsReadable {
-				items = append(items, s.BuildScopedMethodCompletions(state, strukt, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
+				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, strukt, filterMembers, symbolInPosition)...)
 			}
 
 		case *symbols.Bitstruct:
@@ -600,7 +684,7 @@ func (s *Search) BuildCompletionList(
 			}
 
 			if methodsReadable {
-				items = append(items, s.BuildScopedMethodCompletions(state, bitstruct, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
+				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, bitstruct, filterMembers, symbolInPosition)...)
 			}
 
 		case *symbols.Enumerator:
@@ -674,7 +758,7 @@ func (s *Search) BuildCompletionList(
 			}
 
 			if methodsReadable {
-				items = append(items, s.BuildScopedMethodCompletions(state, enum, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
+				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, enum, filterMembers, symbolInPosition)...)
 			}
 
 		case *symbols.Fault:
@@ -700,7 +784,7 @@ func (s *Search) BuildCompletionList(
 			}
 
 			if methodsReadable {
-				items = append(items, s.BuildScopedMethodCompletions(state, fault, doc.URI, ctx.Position, filterMembers, symbolInPosition)...)
+				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, fault, filterMembers, symbolInPosition)...)
 			}
 		}
 	} else {
@@ -767,56 +851,106 @@ func (s *Search) BuildCompletionList(
 // a bare dot expression like "c.;" produces an ERROR node, causing local
 // variable declarations in the same function body to be lost.
 //
-// It patches ALL bare dot expressions in the source (not just the one at the
-// cursor) because a single broken expression elsewhere in the file can cause
-// tree-sitter's error recovery to swallow the entire function body into an
-// ERROR node, hiding variable declarations needed for completion.
+// The first attempt patches only the containing function range. That keeps the
+// speculative source as small and local as possible for the common case where
+// the current function is the only broken parse region. If the containing
+// function cannot be located or range patching cannot produce a usable access
+// path, the fallback patches all bare separators in the source to preserve the
+// previous recovery behavior.
 //
-// A "bare dot" is a '.' followed by a non-identifier character such as
-// whitespace, ';', newline, ')', '}', or ']'. For each bare dot it inserts
-// a placeholder identifier ("_z") and, when there is no trailing semicolon
-// before a newline, also appends one so tree-sitter can parse the statement.
-//
-// Returns the placeholder document, the symbol-in-position from the modified
-// source, and a cleanup function that MUST be called (typically via defer) to
-// restore the original document in the project state.
-//
-// If the placeholder insertion fails for any reason, returns
-// (nil, Word{}, func() {}).
+// Both attempts parse into an isolated ProjectState built by
+// BuildSpeculativeDocumentState. The real ProjectState is never refreshed,
+// dirtied, or restored as part of completion.
 func (s *Search) retryWithPlaceholder(
 	doc *document.Document,
 	cursorPos symbols.Position,
 	state *l.ProjectState,
-) (*document.Document, sourcecode.Word, func()) {
-	cleanup := func() {}
-
+) (*document.Document, sourcecode.Word, *l.ProjectState) {
 	source := doc.SourceCode.Text
 	cursorOffset := cursorPos.IndexIn(source)
 	if cursorOffset < 0 || cursorOffset > len(source) {
-		return nil, sourcecode.Word{}, cleanup
+		return nil, sourcecode.Word{}, nil
+	}
+
+	if functionRange, ok := containingFunctionRange(doc.URI, cursorPos, state); ok {
+		if modified, newCursorOffset, ok := patchBrokenSeparatorsInRange(source, functionRange, cursorOffset); ok {
+			if placeholderDoc, placeholderSymbol, speculativeState := s.speculativePlaceholder(doc.URI, modified, newCursorOffset, state); placeholderDoc != nil && placeholderSymbol.HasAccessPath() {
+				return placeholderDoc, placeholderSymbol, speculativeState
+			}
+		}
 	}
 
 	modified, newCursorOffset := patchBrokenSeparators(source, cursorOffset)
+	return s.speculativePlaceholder(doc.URI, modified, newCursorOffset, state)
+}
 
-	placeholderDoc := document.NewDocument(doc.URI, modified)
-	parser := p.NewParser(s.logger)
-	state.RefreshDocumentIdentifiers(&placeholderDoc, &parser)
-
-	// Compute the new cursor position from the adjusted offset.
-	newCursorPos := placeholderDoc.SourceCode.OffsetToPosition(newCursorOffset)
-
-	placeholderSymbol := placeholderDoc.SourceCode.SymbolInPosition(
-		newCursorPos,
-		state.GetUnitModulesByDoc(doc.URI),
-	)
-
-	cleanup = func() {
-		// Restore the original document's symbols in the project state.
-		parser := p.NewParser(s.logger)
-		state.RefreshDocumentIdentifiers(doc, &parser)
+// containingFunctionRange returns the smallest parsed function range enclosing
+// cursorPos in docId. The range comes from the existing project state, so it can
+// be used before speculative placeholder parsing mutates any source text.
+func containingFunctionRange(docId string, cursorPos symbols.Position, state *l.ProjectState) (symbols.Range, bool) {
+	unitModules := state.GetUnitModulesByDoc(docId)
+	if unitModules == nil {
+		return symbols.Range{}, false
 	}
 
-	return &placeholderDoc, placeholderSymbol, cleanup
+	var best symbols.Range
+	found := false
+	bestSpan := ^uint(0)
+	for _, module := range unitModules.Modules() {
+		for _, function := range module.ChildrenFunctions {
+			functionRange := function.GetDocumentRange()
+			if !functionRange.HasPosition(cursorPos) {
+				continue
+			}
+
+			span := (functionRange.End.Line - functionRange.Start.Line) + 1
+			if !found || span < bestSpan {
+				best = functionRange
+				bestSpan = span
+				found = true
+			}
+		}
+	}
+
+	return best, found
+}
+
+// patchBrokenSeparatorsInRange applies placeholder separator repair only within
+// sourceRange and splices the patched range back into source. Cursor adjustment
+// is delegated to patchBrokenSeparators for the range-local substring and then
+// rebased to the original full-source offset.
+func patchBrokenSeparatorsInRange(source string, sourceRange symbols.Range, cursorOffset int) (string, int, bool) {
+	start := sourceRange.Start.IndexIn(source)
+	end := sourceRange.End.IndexIn(source)
+	if start < 0 || end < start || cursorOffset < start || cursorOffset > end || end > len(source) {
+		return "", 0, false
+	}
+
+	patchedRange, rangeCursorOffset := patchBrokenSeparators(source[start:end], cursorOffset-start)
+	modified := source[:start] + patchedRange + source[end:]
+	return modified, start + rangeCursorOffset, true
+}
+
+// speculativePlaceholder parses modified source into an isolated project state
+// and returns the placeholder symbol at newCursorOffset from that speculative
+// view. It does not mutate the caller's ProjectState.
+func (s *Search) speculativePlaceholder(
+	docURI string,
+	modified string,
+	newCursorOffset int,
+	state *l.ProjectState,
+) (*document.Document, sourcecode.Word, *l.ProjectState) {
+	placeholderDoc := document.NewDocument(docURI, modified)
+	parser := p.NewParser(s.logger)
+	speculativeState := state.BuildSpeculativeDocumentState(&placeholderDoc, &parser)
+
+	newCursorPos := placeholderDoc.SourceCode.OffsetToPosition(newCursorOffset)
+	placeholderSymbol := placeholderDoc.SourceCode.SymbolInPosition(
+		newCursorPos,
+		speculativeState.GetUnitModulesByDoc(docURI),
+	)
+
+	return &placeholderDoc, placeholderSymbol, speculativeState
 }
 
 // patchBrokenSeparators finds every bare "." and bare "::" in source and
@@ -965,6 +1099,7 @@ func (s *Search) findParentTypeWithCompletions(
 	searchParams sp.SearchParams,
 	state *l.ProjectState,
 	completionPosition symbols.Position,
+	methodLookup *methodCompletionLookupContext,
 	debugger FindDebugger,
 ) (bool, int, []protocol.CompletionItem, option.Option[symbols.Indexable]) {
 	prevIndexableResult := s.findInParentSymbols(searchParams, state, debugger)
@@ -1003,7 +1138,7 @@ func (s *Search) findParentTypeWithCompletions(
 			// base type, an instance of it, or an instance of an inline distinct
 			// pointing to it.
 			if methodsReadable {
-				items = append(items, s.BuildScopedMethodCompletions(state, distinct, searchParams.DocId().Get(), completionPosition, filterMembers, symbolInPosition)...)
+				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, distinct, filterMembers, symbolInPosition)...)
 			}
 
 			if distinct.IsInline() {

@@ -20,10 +20,11 @@ import (
 
 // ProjectState is the central state manager that holds all parsed information.
 type ProjectState struct {
-	documents    *document.DocumentStore    // Active documents store
-	symbolsTable symbols_table.SymbolsTable // Source of truth - hierarchical storage (Document → Module → Symbols)
-	fqnIndex     *trie.Trie                 // Fast lookup index - trie-based Full Qualified Name search (module::symbol)
-	usageIndex   *usage.Index               // Fast lookup index for declarations and resolved usage occurrences
+	documents           *document.DocumentStore    // Active documents store
+	symbolsTable        symbols_table.SymbolsTable // Source of truth - hierarchical storage (Document → Module → Symbols)
+	fqnIndex            *trie.Trie                 // Fast lookup index - trie-based Full Qualified Name search (module::symbol)
+	receiverMethodIndex *receiverMethodIndex       // Fast lookup index for receiver-bound methods used by member completion
+	usageIndex          *usage.Index               // Fast lookup index for declarations and resolved usage occurrences
 
 	diagnostics map[string][]protocol.Diagnostic
 
@@ -36,12 +37,13 @@ type ProjectState struct {
 
 func NewProjectState(logger commonlog.Logger, languageVersion option.Option[string], debug bool) ProjectState {
 	projectState := ProjectState{
-		documents:     document.NewDocumentStore(fs.FileStorage{}),
-		symbolsTable:  symbols_table.NewSymbolsTable(),
-		fqnIndex:      trie.NewTrie(),
-		usageIndex:    usage.NewIndex(),
-		diagnostics:   make(map[string][]protocol.Diagnostic),
-		documentLocks: make(map[string]*sync.Mutex),
+		documents:           document.NewDocumentStore(fs.FileStorage{}),
+		symbolsTable:        symbols_table.NewSymbolsTable(),
+		fqnIndex:            trie.NewTrie(),
+		receiverMethodIndex: newReceiverMethodIndex(),
+		usageIndex:          usage.NewIndex(),
+		diagnostics:         make(map[string][]protocol.Diagnostic),
+		documentLocks:       make(map[string]*sync.Mutex),
 
 		logger:       logger,
 		debugEnabled: debug,
@@ -73,6 +75,14 @@ func (s *ProjectState) GetAllUnitModules() map[protocol.DocumentUri]symbols_tabl
 
 func (s *ProjectState) SearchByFQN(query string) []symbols.Indexable {
 	return s.fqnIndex.Search(query)
+}
+
+// SearchReceiverMethods returns receiver-bound methods indexed for receiver and
+// optionally filtered by method-name prefix. The receiver string is the parsed
+// receiver identifier, not a canonical resolved type ID, so callers must still
+// apply visibility and receiver-relationship checks before surfacing results.
+func (s *ProjectState) SearchReceiverMethods(receiver string, prefix string) []*symbols.Function {
+	return s.receiverMethodIndex.Search(receiver, prefix)
 }
 
 // GetUsageIndex returns the in-memory symbol occurrence index owned by the project state.
@@ -137,18 +147,55 @@ func (s *ProjectState) RefreshDocumentIdentifiers(doc *document.Document, parser
 	s.usageIndex.ReplaceDocument(doc.URI, usage.CollectDocumentOccurrences(doc, parsedModules))
 }
 
+// BuildSpeculativeDocumentState parses doc into an isolated, read-only project
+// state for completion recovery. It shares already parsed project modules as
+// immutable lookup data, but registers the speculative document, FQN entries,
+// and receiver-method entries only in the returned state.
+//
+// This deliberately does not update the real document store, symbols table,
+// usage index, or pending-resolution queues. Callers use it when they need a
+// placeholder parse to recover local variables from incomplete code while an LSP
+// completion request is in flight.
+func (s *ProjectState) BuildSpeculativeDocumentState(doc *document.Document, parser *parser.Parser) *ProjectState {
+	parsedModules, pendingTypes := parser.ParseSymbols(doc)
+
+	speculativeDocuments := document.NewDocumentStore(fs.FileStorage{})
+	speculativeDocuments.RootURI = s.documents.RootURI
+	speculativeDocuments.Set(doc)
+
+	speculativeState := &ProjectState{
+		documents:           speculativeDocuments,
+		symbolsTable:        s.symbolsTable.CloneForSpeculation(),
+		fqnIndex:            trie.NewTrie(),
+		receiverMethodIndex: newReceiverMethodIndex(),
+		usageIndex:          usage.NewIndex(),
+		diagnostics:         make(map[string][]protocol.Diagnostic),
+		documentLocks:       make(map[string]*sync.Mutex),
+		logger:              s.logger,
+		debugEnabled:        s.debugEnabled,
+	}
+	speculativeState.symbolsTable.Register(parsedModules, pendingTypes)
+	for docId, unitModules := range speculativeState.symbolsTable.All() {
+		speculativeState.indexParsedSymbols(unitModules, string(docId))
+	}
+
+	return speculativeState
+}
+
 func (s *ProjectState) DeleteDocument(docId string) {
 	unlockDocument := s.LockDocument(docId)
 	defer unlockDocument()
 
 	s.symbolsTable.DeleteDocument(docId)
 	s.fqnIndex.ClearByTag(docId)
+	s.receiverMethodIndex.ClearByDocument(docId)
 	s.usageIndex.DeleteDocument(docId)
 }
 
 func (s *ProjectState) RenameDocument(oldDocId string, newDocId string) {
 	s.documents.Rename(oldDocId, newDocId)
 	s.fqnIndex.ClearByTag(oldDocId)
+	s.receiverMethodIndex.ClearByDocument(oldDocId)
 	s.symbolsTable.RenameDocument(oldDocId, newDocId)
 	s.usageIndex.RenameDocument(oldDocId, newDocId)
 
@@ -175,11 +222,13 @@ func (s *ProjectState) CloseDocument(uri protocol.DocumentUri) {
 
 func (s *ProjectState) indexParsedSymbols(parsedModules symbols_table.UnitModules, docId string) {
 	s.fqnIndex.ClearByTag(docId)
+	s.receiverMethodIndex.ClearByDocument(docId)
 
 	// Register in the index, the root elements
 	for _, module := range parsedModules.Modules() {
 		for _, fun := range module.ChildrenFunctions {
 			s.fqnIndex.Insert(fun)
+			s.receiverMethodIndex.Insert(fun, docId)
 		}
 		for _, variable := range module.Variables {
 			s.fqnIndex.Insert(variable)

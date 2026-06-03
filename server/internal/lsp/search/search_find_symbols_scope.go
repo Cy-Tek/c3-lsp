@@ -15,6 +15,25 @@ type FindSymbolsParams struct {
 	position           option.Option[symbols.Position]
 }
 
+// scopedCompletionModule describes a module visible from a completion request
+// plus the visibility metadata needed by callers that do not need to materialize
+// every symbol in that module. The method-completion path uses this to filter
+// indexed receiver methods by the same module/private rules as findSymbolsInScope
+// without scanning every visible non-method symbol.
+type scopedCompletionModule struct {
+	// module is a parsed module visible from the request's current module/import
+	// context. It is used for module identity and declaration visibility checks.
+	module *symbols.Module
+
+	// isForeignModule is true when module is not the cursor's enclosing module.
+	// Private symbols from foreign modules must be hidden from completion output.
+	isForeignModule bool
+
+	// moduleOnly marks submodules that should be offered only as module path
+	// completions, not as sources of top-level symbols or receiver methods.
+	moduleOnly bool
+}
+
 // modulePathMatchesSuffix reports whether importedModule can be addressed by
 // suffix from the current scope. The match must start on a C3 module-path
 // boundary so an import like `mysdl3` does not satisfy a typed path of `sdl3`.
@@ -39,11 +58,10 @@ func appendModuleCandidate(candidates []symbols.ModulePath, seen map[string]bool
 	return append(candidates, modulePath)
 }
 
-// Returns all symbols in scope.
-// Detail: StructMembers and Enumerables are inlined
-func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectState) []symbols.Indexable {
-	var symbolsCollection []symbols.Indexable
-
+// findModulesInCompletionScope returns the modules that are visible for a
+// completion request using the same module-path, import, implicit-import,
+// private-visibility, and module-only rules as findSymbolsInScope.
+func (s *Search) findModulesInCompletionScope(params FindSymbolsParams, state *p.ProjectState) []scopedCompletionModule {
 	var currentContextModules []symbols.ModulePath
 	currentContextModuleSeen := make(map[string]bool)
 	var currentModule *symbols.Module
@@ -132,10 +150,26 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 		)
 	}
 
+	scopedModules := make([]scopedCompletionModule, 0, len(modulesToLook))
 	for _, module := range modulesToLook {
-		// Determine if this module is foreign (not the module the cursor is in).
-		// @private symbols should only be visible within their own module.
-		isForeignModule := currentModule == nil || module.GetModuleString() != currentModule.GetModuleString()
+		scopedModules = append(scopedModules, scopedCompletionModule{
+			module:          module,
+			isForeignModule: currentModule == nil || module.GetModuleString() != currentModule.GetModuleString(),
+			moduleOnly:      moduleOnly[module.GetModuleString()],
+		})
+	}
+
+	return scopedModules
+}
+
+// Returns all symbols in scope.
+// Detail: StructMembers and Enumerables are inlined
+func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectState) []symbols.Indexable {
+	var symbolsCollection []symbols.Indexable
+
+	for _, scopedModule := range s.findModulesInCompletionScope(params, state) {
+		module := scopedModule.module
+		isForeignModule := scopedModule.isForeignModule
 		isCurrentDocumentModule := module.GetDocumentURI() == params.docId
 
 		// Only include Module itself, when text is not already prepended with same module name
@@ -146,7 +180,7 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			symbolsCollection = append(symbolsCollection, module)
 		}
 
-		if moduleOnly[module.GetModuleString()] {
+		if scopedModule.moduleOnly {
 			continue
 		}
 
