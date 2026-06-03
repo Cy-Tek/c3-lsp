@@ -888,7 +888,7 @@ func (s *Search) retryWithPlaceholder(
 		return nil, sourcecode.Word{}, nil
 	}
 
-	if functionRange, ok := containingFunctionRange(doc.URI, cursorPos, state); ok {
+	if functionRange, ok := containingFunctionRange(doc, doc.URI, cursorPos, state); ok {
 		if modified, newCursorOffset, ok := patchBrokenSeparatorsInRange(source, functionRange, cursorOffset); ok {
 			if placeholderDoc, placeholderSymbol, speculativeState := s.speculativePlaceholder(doc.URI, modified, newCursorOffset, state); placeholderDoc != nil && placeholderSymbol.HasAccessPath() {
 				return placeholderDoc, placeholderSymbol, speculativeState
@@ -901,34 +901,88 @@ func (s *Search) retryWithPlaceholder(
 }
 
 // containingFunctionRange returns the smallest parsed function range enclosing
-// cursorPos in docId. The range comes from the existing project state, so it can
-// be used before speculative placeholder parsing mutates any source text.
-func containingFunctionRange(docId string, cursorPos symbols.Position, state *l.ProjectState) (symbols.Range, bool) {
+// cursorPos in docId. If incomplete syntax has collapsed parsed function ranges,
+// it falls back to a textual brace scan so placeholder recovery can still patch
+// only the enclosing function instead of the whole source file.
+func containingFunctionRange(doc *document.Document, docId string, cursorPos symbols.Position, state *l.ProjectState) (symbols.Range, bool) {
 	unitModules := state.GetUnitModulesByDoc(docId)
-	if unitModules == nil {
+	if unitModules != nil {
+		var best symbols.Range
+		found := false
+		bestSpan := ^uint(0)
+		for _, module := range unitModules.Modules() {
+			for _, function := range module.ChildrenFunctions {
+				functionRange := function.GetDocumentRange()
+				if !functionRange.HasPosition(cursorPos) {
+					continue
+				}
+
+				span := (functionRange.End.Line - functionRange.Start.Line) + 1
+				if !found || span < bestSpan {
+					best = functionRange
+					bestSpan = span
+					found = true
+				}
+			}
+		}
+		if found {
+			return best, true
+		}
+	}
+
+	return textualContainingFunctionRange(doc, cursorPos)
+}
+
+// textualContainingFunctionRange recovers an enclosing top-level C3 function
+// range by scanning source text around cursorPos. It is intentionally used only
+// when parsed ranges no longer contain the cursor due to transient incomplete
+// code, such as a bare member access after an if/while block.
+func textualContainingFunctionRange(doc *document.Document, cursorPos symbols.Position) (symbols.Range, bool) {
+	source := doc.SourceCode.Text
+	cursorOffset := cursorPos.IndexIn(source)
+	if cursorOffset < 0 || cursorOffset > len(source) {
 		return symbols.Range{}, false
 	}
 
-	var best symbols.Range
-	found := false
-	bestSpan := ^uint(0)
-	for _, module := range unitModules.Modules() {
-		for _, function := range module.ChildrenFunctions {
-			functionRange := function.GetDocumentRange()
-			if !functionRange.HasPosition(cursorPos) {
-				continue
-			}
+	beforeCursor := source[:cursorOffset]
+	fnStart := strings.LastIndex(beforeCursor, "\nfn ")
+	if fnStart >= 0 {
+		fnStart++
+	} else if strings.HasPrefix(beforeCursor, "fn ") {
+		fnStart = 0
+	} else {
+		return symbols.Range{}, false
+	}
 
-			span := (functionRange.End.Line - functionRange.Start.Line) + 1
-			if !found || span < bestSpan {
-				best = functionRange
-				bestSpan = span
-				found = true
+	braceStartRelative := strings.Index(source[fnStart:], "{")
+	if braceStartRelative < 0 {
+		return symbols.Range{}, false
+	}
+	braceStart := fnStart + braceStartRelative
+	if braceStart > cursorOffset {
+		return symbols.Range{}, false
+	}
+
+	depth := 0
+	for i := braceStart; i < len(source); i++ {
+		switch source[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return symbols.Range{
+					Start: doc.SourceCode.OffsetToPosition(fnStart),
+					End:   doc.SourceCode.OffsetToPosition(i + 1),
+				}, true
 			}
 		}
 	}
 
-	return best, found
+	return symbols.Range{
+		Start: doc.SourceCode.OffsetToPosition(fnStart),
+		End:   doc.SourceCode.OffsetToPosition(len(source)),
+	}, true
 }
 
 // patchBrokenSeparatorsInRange applies placeholder separator repair only within

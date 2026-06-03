@@ -121,6 +121,29 @@ fn void process_input()
 	assert.Contains(t, labels, "Event.requests_quit")
 }
 
+func TestContainingFunctionRange_falls_back_to_text_for_bare_dot_after_control_flow_parse_collapse(t *testing.T) {
+	state := NewTestState()
+	source, position := parseBodyWithCursor(`module app;
+
+fn void process_input()
+{
+	int e;
+	while (true) {
+		if (e > 0) {
+			return;
+		}
+		e.|||
+	}
+}`)
+	state.registerDoc("app.c3", source)
+	doc := state.GetDoc("app.c3")
+
+	functionRange, ok := containingFunctionRange(&doc, doc.URI, position, &state.state)
+
+	require.True(t, ok)
+	assert.Equal(t, symbols.NewRange(2, 0, 11, 1), functionRange)
+}
+
 func TestBuildCompletionList_is_safe_past_end_of_file(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
