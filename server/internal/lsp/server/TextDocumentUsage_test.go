@@ -64,6 +64,40 @@ fn void setup()
 	assert.Equal(t, 1, matches, "completions: %#v", completions)
 }
 
+func TestTextDocumentSignatureHelpOmitsImplicitMethodReceiver(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+struct Texture {}
+struct Rect {}
+
+fn void Texture.update(&self, Rect* rect, void* pixels, int pitch) {}
+
+fn void draw()
+{
+	Texture texture;
+	texture.update(|||)
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	signatureHelp, err := server.TextDocumentSignatureHelp(nil, &protocol.SignatureHelpParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, signatureHelp)
+	require.Len(t, signatureHelp.Signatures, 1)
+
+	signature := signatureHelp.Signatures[0]
+	assert.Equal(t, "app::Texture.update(Rect* rect, void* pixels, int pitch)", signature.Label)
+	assert.Len(t, signature.Parameters, 3)
+	assert.Equal(t, "Rect* rect", signature.Parameters[0].Label)
+}
+
 func TestTextDocumentDocumentHighlightReturnsSameDocumentOccurrences(t *testing.T) {
 	server := newUsageTestServer(t)
 	source, position := parseUsageBodyWithCursor(`module app;

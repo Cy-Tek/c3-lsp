@@ -37,23 +37,9 @@ func (h *Server) TextDocumentSignatureHelp(context *glsp.Context, params *protoc
 		return nil, nil
 	}
 
-	parameters := []protocol.ParameterInformation{}
-	argsToStringify := []string{}
-	for _, arg := range function.GetArguments() {
-		argsToStringify = append(
-			argsToStringify,
-			arg.GetType().String()+" "+arg.GetName(),
-		)
-		parameters = append(
-			parameters,
-			protocol.ParameterInformation{
-				Label: arg.GetType().String() + " " + arg.GetName(),
-
-				// TODO: Parse '@param' contract text to get param docs
-				Documentation: nil,
-			},
-		)
-	}
+	callTarget := doc.SourceCode.SymbolInPosition(posOption.Get(), h.state.GetUnitModulesByDoc(docId))
+	omitImplicitReceiver := function.FunctionType() == symbols.Method && callTarget.HasAccessPath()
+	argsToStringify, parameters := signatureHelpParameters(function, omitImplicitReceiver)
 
 	// Count number of commas (,) written from previous `(`
 	activeParameter := countWrittenArguments(posOption.Get(), doc.SourceCode)
@@ -82,6 +68,35 @@ func (h *Server) TextDocumentSignatureHelp(context *glsp.Context, params *protoc
 	}
 
 	return &signatureHelp, nil
+}
+
+// signatureHelpParameters formats the arguments shown in LSP signature help.
+// When a receiver method is invoked through member syntax such as `value.foo()`,
+// C3 passes the receiver argument implicitly, so the stored first argument should
+// not be shown as a parameter the user still needs to type.
+func signatureHelpParameters(function *symbols.Function, omitImplicitReceiver bool) ([]string, []protocol.ParameterInformation) {
+	parameters := []protocol.ParameterInformation{}
+	argsToStringify := []string{}
+	args := function.GetArguments()
+	if omitImplicitReceiver && len(args) > 0 {
+		args = args[1:]
+	}
+
+	for _, arg := range args {
+		label := arg.GetType().String() + " " + arg.GetName()
+		argsToStringify = append(argsToStringify, label)
+		parameters = append(
+			parameters,
+			protocol.ParameterInformation{
+				Label: label,
+
+				// TODO: Parse '@param' contract text to get param docs
+				Documentation: nil,
+			},
+		)
+	}
+
+	return argsToStringify, parameters
 }
 
 func countWrittenArguments(startArgumentsPosition symbols.Position, s sourcecode.SourceCode) option.Option[uint32] {
