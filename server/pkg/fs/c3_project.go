@@ -55,7 +55,7 @@ func ReadC3ProjectConfig(projectDir string) (*C3ProjectConfig, error) {
 	}
 
 	var config C3ProjectConfig
-	if err := json.Unmarshal(stripJSONComments(data), &config); err != nil {
+	if err := json.Unmarshal(normalizeC3JSON(data), &config); err != nil {
 		return nil, fmt.Errorf("error parsing project.json: %w", err)
 	}
 
@@ -82,6 +82,15 @@ func ScanProjectForC3(projectDir string) ([]string, error) {
 	sources = append(sources, config.TestSources...)
 
 	return scanC3Sources(projectDir, sources)
+}
+
+// normalizeC3JSON converts C3 project-style JSON into strict JSON accepted by
+// Go's standard decoder. C3 manifests commonly allow comments and trailing
+// commas in generated templates, while encoding/json intentionally rejects both.
+// Keeping the normalization local to manifest reads preserves strict decoding
+// for the actual object model while matching the syntax users see in C3 files.
+func normalizeC3JSON(data []byte) []byte {
+	return stripJSONTrailingCommas(stripJSONComments(data))
 }
 
 // stripJSONComments removes the // and /* */ comments accepted by C3 project
@@ -138,6 +147,63 @@ func stripJSONComments(data []byte) []byte {
 					i++
 				}
 				i++
+				continue
+			}
+		}
+
+		out.WriteByte(ch)
+	}
+
+	return []byte(out.String())
+}
+
+// stripJSONTrailingCommas removes commas that are immediately followed by a
+// closing object or array delimiter outside strings. The helper runs after
+// comment removal so the lookahead only needs to consider whitespace and JSON
+// delimiters, and it preserves all other commas for the standard decoder.
+func stripJSONTrailingCommas(data []byte) []byte {
+	text := string(data)
+	var out strings.Builder
+	out.Grow(len(text))
+
+	inString := false
+	escaped := false
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+
+		if inString {
+			out.WriteByte(ch)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+
+		if ch == '"' {
+			inString = true
+			out.WriteByte(ch)
+			continue
+		}
+
+		if ch == ',' {
+			next := i + 1
+			for next < len(text) {
+				switch text[next] {
+				case ' ', '\t', '\r', '\n':
+					next++
+					continue
+				}
+				break
+			}
+			if next < len(text) && (text[next] == '}' || text[next] == ']') {
 				continue
 			}
 		}
@@ -251,7 +317,7 @@ func readC3LibraryManifest(c3lPath string) (*C3LibraryManifest, error) {
 	}
 
 	var manifest C3LibraryManifest
-	if err := json.Unmarshal(stripJSONComments(data), &manifest); err != nil {
+	if err := json.Unmarshal(normalizeC3JSON(data), &manifest); err != nil {
 		return nil, fmt.Errorf("error parsing manifest.json in %s: %w", c3lPath, err)
 	}
 

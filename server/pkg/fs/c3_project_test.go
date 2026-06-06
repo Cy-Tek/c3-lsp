@@ -55,6 +55,26 @@ func TestReadC3ProjectConfig_AllowsC3StyleComments(t *testing.T) {
 	assert.Equal(t, []string{"mylib"}, config.Dependencies)
 }
 
+func TestReadC3ProjectConfig_AllowsTrailingCommas(t *testing.T) {
+	tmpDir := t.TempDir()
+	projectJSON := `{
+		// c3c-generated project templates commonly leave trailing commas.
+		"sources": ["src/**",],
+		"targets": {
+			"app": {
+				"type": "executable",
+			},
+		},
+	}`
+	err := os.WriteFile(filepath.Join(tmpDir, "project.json"), []byte(projectJSON), 0644)
+	require.NoError(t, err)
+
+	config, err := ReadC3ProjectConfig(tmpDir)
+	assert.NoError(t, err)
+	require.NotNil(t, config)
+	assert.Equal(t, []string{"src/**"}, config.Sources)
+}
+
 func TestReadC3ProjectConfig_NoDependencies(t *testing.T) {
 	tmpDir := t.TempDir()
 	projectJSON := `{
@@ -245,6 +265,27 @@ func TestScanProjectForC3_UsesProjectSources(t *testing.T) {
 		filepath.Join(srcDir, "main.c3"),
 		filepath.Join(testDir, "app_test.c3"),
 	}, files)
+}
+
+func TestScanProjectForC3_UsesProjectSourcesWithTrailingCommas(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "src")
+	require.NoError(t, os.MkdirAll(srcDir, 0755))
+
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "project.json"), []byte(`{
+		"sources": ["src/**",],
+		"targets": {
+			"app": {
+				"type": "executable",
+			},
+		},
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "main.c3"), []byte("module stale;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "main.c3"), []byte("module app;"), 0644))
+
+	files, err := ScanProjectForC3(tmpDir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{filepath.Join(srcDir, "main.c3")}, files)
 }
 
 func TestScanDependencyForC3_NoManifestFallsBackToTopLevel(t *testing.T) {
