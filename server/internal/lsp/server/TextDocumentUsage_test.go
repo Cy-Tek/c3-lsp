@@ -131,6 +131,60 @@ fn void render()
 	assert.Equal(t, "int size = 10", signature.Parameters[0].Label)
 }
 
+func TestTextDocumentSignatureHelpResolvesMethodOnGenericAliasReceiver(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+import std::collections::interfacelist;
+
+alias DayList = interfacelist::InterfaceList{Day};
+
+interface Day {}
+
+struct YearHarness
+{
+	DayList days;
+}
+
+fn void YearHarness.to_format(&self)
+{
+	self.days.tinit(|||)
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+	registerUsageTestDoc(t, server, "/tmp/interfacelist.c3", `module std::collections::interfacelist <Type>;
+
+struct InterfaceList
+{
+	Type *entries;
+}
+
+<*
+ Initialize the list using the temp allocator.
+*>
+fn InterfaceList* InterfaceList.tinit(&self, sz initial_capacity = 16) {}`)
+
+	signatureHelp, err := server.TextDocumentSignatureHelp(nil, &protocol.SignatureHelpParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, signatureHelp)
+	require.Len(t, signatureHelp.Signatures, 1)
+
+	signature := signatureHelp.Signatures[0]
+	assert.Equal(t, "std::collections::interfacelist::InterfaceList.tinit(sz initial_capacity = 16)", signature.Label)
+	assert.Len(t, signature.Parameters, 1)
+	assert.Equal(t, "sz initial_capacity = 16", signature.Parameters[0].Label)
+	assert.Equal(t, protocol.MarkupContent{
+		Kind:  protocol.MarkupKindMarkdown,
+		Value: "### Documentation\n\nInitialize the list using the temp allocator.",
+	}, signature.Documentation)
+}
+
 func TestTextDocumentDocumentHighlightReturnsSameDocumentOccurrences(t *testing.T) {
 	server := newUsageTestServer(t)
 	source, position := parseUsageBodyWithCursor(`module app;

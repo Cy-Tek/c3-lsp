@@ -21,6 +21,36 @@ import (
 // symbol extraction has lost function-local variables; ambiguous cases return
 // None so callers can fall back to parser-backed lookup.
 func lexicalReceiverTypeForBareAccess(doc *document.Document, cursorPos symbols.Position, receiver string) option.Option[string] {
+	typeExpr := lexicalReceiverTypeExpressionForBareAccess(doc, cursorPos, receiver)
+	if typeExpr.IsNone() {
+		return option.None[string]()
+	}
+
+	typeName, ok := firstTypeName(typeExpr.Get())
+	if !ok {
+		return option.None[string]()
+	}
+
+	return option.Some(typeName)
+}
+
+// lexicalReceiverSemanticTypeForBareAccess returns a best-effort semantic type
+// for the same incomplete-code receiver declarations handled by
+// lexicalReceiverTypeForBareAccess. Unlike the textual helper, it preserves
+// generic arguments such as `List{Answers}` so callers can substitute generic
+// method parameters against the concrete receiver instance.
+func lexicalReceiverSemanticTypeForBareAccess(doc *document.Document, cursorPos symbols.Position, receiver string) option.Option[symbols.Type] {
+	typeExpr := lexicalReceiverTypeExpressionForBareAccess(doc, cursorPos, receiver)
+	if typeExpr.IsNone() {
+		return option.None[symbols.Type]()
+	}
+
+	return lexicalTypeFromExpression(typeExpr.Get())
+}
+
+// lexicalReceiverTypeExpressionForBareAccess finds the raw type expression of a
+// simple local receiver used in incomplete member-access contexts.
+func lexicalReceiverTypeExpressionForBareAccess(doc *document.Document, cursorPos symbols.Position, receiver string) option.Option[string] {
 	if receiver == "" {
 		return option.None[string]()
 	}
@@ -37,19 +67,83 @@ func lexicalReceiverTypeForBareAccess(doc *document.Document, cursorPos symbols.
 		}
 	}
 
-	declarationPattern := regexp.MustCompile(`(?m)([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*[\*\?])?)\s+` + regexp.QuoteMeta(receiver) + `\s*(?:[=;,)])`)
+	declarationPattern := regexp.MustCompile(`(?m)([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*\{[^;\n]*\})?(?:\s*[\*\?])?)\s+` + regexp.QuoteMeta(receiver) + `\s*(?:[=;,)])`)
 	matches := declarationPattern.FindAllStringSubmatch(beforeCursor, -1)
 	if len(matches) == 0 {
 		return option.None[string]()
 	}
 
-	typeName := strings.TrimSpace(matches[len(matches)-1][1])
-	typeName = strings.TrimRight(typeName, "*?")
-	if typeName == "" {
+	typeExpr := strings.TrimSpace(matches[len(matches)-1][1])
+	if typeExpr == "" {
 		return option.None[string]()
 	}
 
-	return option.Some(typeName)
+	return option.Some(typeExpr)
+}
+
+// lexicalTypeFromExpression parses the small type-expression subset recognized
+// by lexicalReceiverTypeExpressionForBareAccess.
+func lexicalTypeFromExpression(typeExpr string) option.Option[symbols.Type] {
+	typeExpr = strings.TrimSpace(typeExpr)
+	if typeExpr == "" {
+		return option.None[symbols.Type]()
+	}
+
+	optional := false
+	if strings.HasSuffix(typeExpr, "?") {
+		optional = true
+		typeExpr = strings.TrimSpace(strings.TrimSuffix(typeExpr, "?"))
+	}
+
+	pointerCount := 0
+	for strings.HasSuffix(typeExpr, "*") {
+		pointerCount++
+		typeExpr = strings.TrimSpace(strings.TrimSuffix(typeExpr, "*"))
+	}
+
+	typeName, ok := firstTypeName(typeExpr)
+	if !ok {
+		return option.None[symbols.Type]()
+	}
+
+	moduleName := ""
+	if lastSep := strings.LastIndex(typeName, "::"); lastSep >= 0 {
+		moduleName = typeName[:lastSep]
+		typeName = typeName[lastSep+2:]
+	}
+
+	genericArguments := lexicalGenericArgumentsFromExpression(typeExpr)
+	if len(genericArguments) > 0 {
+		return option.Some(symbols.NewTypeWithGeneric(false, optional, typeName, pointerCount, genericArguments, moduleName))
+	}
+
+	if optional {
+		return option.Some(symbols.NewOptionalType(false, typeName, pointerCount, false, false, option.None[int](), moduleName))
+	}
+
+	return option.Some(symbols.NewType(false, typeName, pointerCount, false, false, option.None[int](), moduleName))
+}
+
+// lexicalGenericArgumentsFromExpression extracts comma-separated generic
+// arguments from a simple `Container{Arg}` type expression.
+func lexicalGenericArgumentsFromExpression(typeExpr string) []symbols.Type {
+	open := strings.IndexByte(typeExpr, '{')
+	close := strings.LastIndexByte(typeExpr, '}')
+	if open < 0 || close <= open {
+		return nil
+	}
+
+	argsText := typeExpr[open+1 : close]
+	parts := strings.Split(argsText, ",")
+	genericArguments := make([]symbols.Type, 0, len(parts))
+	for _, part := range parts {
+		genericType := lexicalTypeFromExpression(part)
+		if genericType.IsSome() {
+			genericArguments = append(genericArguments, genericType.Get())
+		}
+	}
+
+	return genericArguments
 }
 
 // lexicalSelfReceiverTypeForBareAccess finds the receiver type from the nearest
@@ -97,11 +191,33 @@ func (s *Search) lexicalReceiverIndexableForBareAccess(
 	for _, fqn := range lexicalReceiverTypeCandidates(receiverType.Get(), doc.URI, cursorPos, state) {
 		matches := state.SearchByFQN(fqn)
 		if len(matches) > 0 {
-			return option.Some(matches[0])
+			return option.Some(resolveLexicalReceiverAlias(matches[0], state))
 		}
 	}
 
 	return option.None[symbols.Indexable]()
+}
+
+// resolveLexicalReceiverAlias unwraps type aliases recovered by bare-dot
+// lexical lookup so completion can use the inspectable target declaration.
+//
+// Parser-backed access-path search already resolves aliases while traversing
+// expressions like `self.days.member`. The lexical recovery path is earlier and
+// cheaper, so it must do the same small alias step before building members and
+// receiver methods. If the alias points at a primitive or otherwise unindexed
+// target, the alias itself is preserved so typedef receiver methods still work.
+func resolveLexicalReceiverAlias(indexable symbols.Indexable, state *l.ProjectState) symbols.Indexable {
+	definition, ok := indexable.(*symbols.Def)
+	if !ok || !definition.ResolvesToType() {
+		return indexable
+	}
+
+	matches := state.SearchByFQN(definition.ResolvedType().GetFullQualifiedName())
+	if len(matches) == 0 {
+		return indexable
+	}
+
+	return matches[0]
 }
 
 // lexicalReceiverTypeCandidates returns FQN candidates for a textual type found

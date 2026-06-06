@@ -52,3 +52,52 @@ fn int run()
 	assert.Contains(t, contents.Value, "### Constraints\n\n- **Requires:** `value > 0` - \"Only positive values are accepted.\"\n- **Ensures:** `return > 0`")
 	assert.Contains(t, contents.Value, "### Attributes\n\n- `@pure`")
 }
+
+func TestTextDocumentHoverResolvesMethodOnGenericAliasReceiver(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+import std::collections::interfacelist;
+
+alias DayList = interfacelist::InterfaceList{Day};
+
+interface Day {}
+
+struct YearHarness
+{
+	DayList days;
+}
+
+fn void YearHarness.to_format(&self)
+{
+	self.days.ti|||nit();
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+	registerUsageTestDoc(t, server, "/tmp/interfacelist.c3", `module std::collections::interfacelist <Type>;
+
+struct InterfaceList
+{
+	Type *entries;
+}
+
+<*
+ Initialize the list using the temp allocator.
+*>
+fn InterfaceList* InterfaceList.tinit(&self, sz initial_capacity = 16) {}`)
+
+	hover, err := server.TextDocumentHover(nil, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, hover)
+	contents, ok := hover.Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Equal(t, protocol.MarkupKindMarkdown, contents.Kind)
+	assert.Contains(t, contents.Value, "```c3\nfn InterfaceList* InterfaceList.tinit(InterfaceList* self, sz initial_capacity = 16)\n```")
+	assert.Contains(t, contents.Value, "### Documentation\n\nInitialize the list using the temp allocator.")
+}

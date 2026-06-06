@@ -1,3 +1,7 @@
+; Variables and constants declared anywhere inside the function or macro body
+; node supplied to FindVariableDeclarations.
+(declaration_stmt [(declaration) (const_declaration)] @local)
+
 ; Variables and constants declared at the top level of a function body
 (func_definition
   body: (macro_func_body

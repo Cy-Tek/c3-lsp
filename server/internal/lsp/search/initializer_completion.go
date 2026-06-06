@@ -45,6 +45,7 @@ type initializerTypeContext struct {
 type initializerCallable struct {
 	function            *symbols.Function
 	hasImplicitReceiver bool
+	receiverType        option.Option[symbols.Type]
 }
 
 // buildInitializerCompletionItems returns struct or bitstruct member
@@ -285,17 +286,35 @@ func (s *Search) inferInitializerTypeFromCallArgument(
 	if argumentType == nil || argumentType.GetName() == "" {
 		return initializerTypeContext{}, false
 	}
+	resolvedArgumentType := s.resolveInitializerArgumentType(*argumentType, callable)
 
 	typeModule := option.None[string]()
-	if argumentType.GetModule() != "" {
-		typeModule = option.Some(argumentType.GetModule())
+	if resolvedArgumentType.GetModule() != "" {
+		typeModule = option.Some(resolvedArgumentType.GetModule())
 	}
 
 	return initializerTypeContext{
-		typeName:   argumentType.GetName(),
+		typeName:   resolvedArgumentType.GetName(),
 		typeModule: typeModule,
 		position:   cursorPosition,
 	}, true
+}
+
+// resolveInitializerArgumentType substitutes a generic method parameter with
+// the concrete generic argument supplied by the member-call receiver. For
+// example, `List{Answers}.push(Type element)` should infer an initializer for
+// `Answers`, not for the generic placeholder `Type`.
+func (s *Search) resolveInitializerArgumentType(argumentType symbols.Type, callable initializerCallable) symbols.Type {
+	if !argumentType.IsGenericArgument() || callable.receiverType.IsNone() {
+		return argumentType
+	}
+
+	receiverType := callable.receiverType.Get()
+	if !receiverType.HasGenericArguments() {
+		return argumentType
+	}
+
+	return receiverType.GetGenericArgument(0).WithDerivedShapeFrom(argumentType)
 }
 
 // findCallableForInitializer resolves a function or method name as it is typed
@@ -362,6 +381,7 @@ func (s *Search) findMemberCallableForInitializer(
 	if receiverType.IsNone() {
 		return initializerCallable{}, false
 	}
+	semanticReceiverType := lexicalReceiverSemanticTypeForBareAccess(doc, cursorPosition, receiverName)
 
 	scopeSymbols := s.findSymbolsInScope(FindSymbolsParams{
 		docId:              doc.URI,
@@ -378,6 +398,7 @@ func (s *Search) findMemberCallableForInitializer(
 			return initializerCallable{
 				function:            function,
 				hasImplicitReceiver: true,
+				receiverType:        semanticReceiverType,
 			}, true
 		}
 	}

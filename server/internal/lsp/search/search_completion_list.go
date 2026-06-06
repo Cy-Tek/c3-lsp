@@ -209,6 +209,10 @@ func completionItemForIndexable(s symbols.Indexable) protocol.CompletionItem {
 // when inserting a method name. Methods are stored as `Type.method`, but member
 // completion should insert only `method` after the receiver separator.
 func methodCompletionReplacementRange(symbolToSearch sourcecode.Word) protocol.Range {
+	if !symbolToSearch.IsSeparator() {
+		return symbolToSearch.TextRange().ToLSP()
+	}
+
 	return protocol_utils.NewLSPRange(
 		uint32(symbolToSearch.PrevAccessPath().TextRange().Start.Line),
 		uint32(symbolToSearch.PrevAccessPath().TextRange().End.Character+1),
@@ -523,6 +527,10 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	switch typedParent := parentType.(type) {
 	case *symbols.Def:
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
+	case *symbols.Interface:
+		for _, child := range typedParent.Children() {
+			items = append(items, completionItemForIndexable(child))
+		}
 	case *symbols.Struct:
 		for _, member := range typedParent.GetMembers() {
 			items = append(items, completionItemForIndexable(member))
@@ -736,6 +744,13 @@ func (s *Search) BuildCompletionList(
 			// empty member list.
 			if methodsReadable {
 				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, prevIndexable, filterMembers, symbolInPosition)...)
+			}
+
+		case *symbols.Interface:
+			for _, child := range prevIndexable.Children() {
+				if !filterMembers || strings.HasPrefix(child.GetName(), symbolInPosition.Text()) {
+					items = append(items, completionItemForIndexable(child))
+				}
 			}
 
 		case *symbols.Struct:

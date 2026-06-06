@@ -116,6 +116,29 @@ fn void render(Texture* texture, int pitch)
 	assert.Equal(t, "Texture", result.Get())
 }
 
+func TestLexicalReceiverSemanticTypeForBareAccess_preserves_generic_arguments(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+import std::collections::list;
+
+struct Answers {
+	int day;
+}
+
+fn void render()
+{
+	List{Answers} answers;
+	answers.|||
+}`)
+	doc := document.NewDocument("app.c3", source)
+
+	result := lexicalReceiverSemanticTypeForBareAccess(&doc, position, "answers")
+
+	require.True(t, result.IsSome())
+	assert.Equal(t, "List", result.Get().GetName())
+	require.True(t, result.Get().HasGenericArguments())
+	assert.Equal(t, "Answers", result.Get().GetGenericArgument(0).GetName())
+}
+
 func TestBuildCompletionList_bare_dot_after_if_uses_lexical_receiver_fallback(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -923,6 +946,62 @@ fn void ColorBuffer.clear_color(&self, uint color) {
 	assertCompletionKind(t, completionList, "value", protocol.CompletionItemKindField)
 }
 
+func TestBuildCompletionList_foreach_item_from_generic_alias_uses_element_interface_type(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"interfacelist.c3",
+		`module std::collections::interfacelist <Type>;
+
+struct InterfaceList
+{
+	Type* entries;
+}
+
+fn void InterfaceList.clear(&self) {}
+fn sz InterfaceList.len(&self) {}`,
+	)
+
+	source, position := parseBodyWithCursor(`module app;
+import std::collections::interfacelist;
+
+alias DayList = interfacelist::InterfaceList{Day};
+
+interface Day
+{
+	fn int day();
+	fn String title();
+	fn String part1();
+	fn String part2();
+}
+
+struct YearHarness
+{
+	DayList days;
+}
+
+fn void YearHarness.to_format(&self)
+{
+	foreach (day : self.days) {
+		day.|||
+	}
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "day", "part1", "part2", "title")
+	assertCompletionKind(t, completionList, "day", protocol.CompletionItemKindFunction)
+	assertCompletionLabelMissing(t, completionList, "InterfaceList.clear")
+	assertCompletionLabelMissing(t, completionList, "InterfaceList.len")
+}
+
 func TestBuildCompletionList(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -1686,7 +1765,7 @@ clr.asso`,
 						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
-							Range:   protocol_utils.NewLSPRange(4, 6, 4, 7),
+							Range:   protocol_utils.NewLSPRange(4, 6, 4, 13),
 						},
 						Detail: cast.ToPtr("fn Color(Color self)"),
 					},
@@ -1716,7 +1795,7 @@ clr.asso`,
 						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
-							Range:   protocol_utils.NewLSPRange(4, 12, 4, 13),
+							Range:   protocol_utils.NewLSPRange(4, 12, 4, 18),
 						},
 						Detail: cast.ToPtr("fn Color(Color self)"),
 					},
@@ -1748,7 +1827,7 @@ green.transp`,
 						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
-							Range:   protocol_utils.NewLSPRange(5, 6, 5, 7),
+							Range:   protocol_utils.NewLSPRange(5, 6, 5, 12),
 						},
 						Detail: cast.ToPtr("fn Color(Color self)"),
 					},
@@ -2310,7 +2389,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					Detail: cast.ToPtr("fn void(Struct self)"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
-						Range:   protocol_utils.NewLSPRange(19, 2, 19, 3),
+						Range:   protocol_utils.NewLSPRange(19, 2, 19, 5),
 					},
 					Documentation: asMarkdown("Fight it")},
 			}},
@@ -2901,6 +2980,14 @@ func assertCompletionLabels(t *testing.T, completionList []protocol.CompletionIt
 	}
 }
 
+func assertCompletionLabelMissing(t *testing.T, completionList []protocol.CompletionItem, label string) {
+	t.Helper()
+
+	for _, item := range completionList {
+		assert.NotEqual(t, label, item.Label, "did not expect completion %q in %v", label, completionList)
+	}
+}
+
 func assertCompletionKind(t *testing.T, completionList []protocol.CompletionItem, label string, kind protocol.CompletionItemKind) {
 	t.Helper()
 
@@ -3210,6 +3297,254 @@ func TestBuildCompletionList_imported_generic_struct_field_methods_with_self_sho
 
 	assert.Contains(t, labels, "List.push", "expected imported generic List methods, got: %v", completionList)
 	assert.Contains(t, labels, "List.len", "expected imported generic List methods, got: %v", completionList)
+}
+
+func TestBuildCompletionList_alias_to_imported_generic_struct_field_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	appSource, position := parseBodyWithCursor(
+		`module app;
+		import std::collections::interfacelist;
+		import std::collections::list;
+
+		alias DayList = interfacelist::InterfaceList{Day};
+
+		interface Day {}
+		interface Printable {}
+		struct Formatter {}
+		struct Answers {}
+
+		struct YearHarness (Printable)
+		{
+			int year;
+			DayList days;
+		}
+
+		fn sz? YearHarness.to_format(&self, Formatter* fmt) @dynamic
+		{
+			self.days.|||
+			self.days.tinit();
+
+			@pool()
+			{
+				List{Answers} answers;
+			};
+
+			return 0;
+		}`,
+	)
+	state.registerDoc("app.c3", appSource)
+	state.registerDoc(
+		"interfacelist.c3",
+		`module std::collections::interfacelist <Type>;
+
+		struct InterfaceList
+		{
+			Type *entries;
+		}
+
+		fn InterfaceList* InterfaceList.tinit(&self, sz initial_capacity = 16) {}
+		fn sz InterfaceList.len(&self) {}`,
+	)
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+		struct List
+		{
+			Type *entries;
+		}`,
+	)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "InterfaceList.tinit", "expected imported generic alias methods, got: %v", completionList)
+	assert.Contains(t, labels, "InterfaceList.len", "expected imported generic alias methods, got: %v", completionList)
+}
+
+func TestBuildCompletionList_self_alias_generic_field_dot_trigger_suggests_container_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	appSource, position := parseBodyWithCursor(
+		`module app;
+		import std::collections::interfacelist;
+
+		alias DayList = interfacelist::InterfaceList{Day};
+
+		interface Day {}
+
+		struct YearHarness
+		{
+			DayList days;
+		}
+
+		fn void YearHarness.init(&self, Allocator alloc, int year)
+		{
+			self.days.|||
+		}`,
+	)
+	state.registerDoc("app.c3", appSource)
+	state.registerDoc(
+		"interfacelist.c3",
+		`module std::collections::interfacelist <Type>;
+
+		struct InterfaceList
+		{
+			Type *entries;
+		}
+
+		fn void InterfaceList.init(&self, Allocator alloc, sz initial_capacity = 16) {}
+		fn void InterfaceList.free(&self) {}`,
+	)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "InterfaceList.init", "expected imported generic alias methods, got: %v", completionList)
+	assert.Contains(t, labels, "InterfaceList.free", "expected imported generic alias methods, got: %v", completionList)
+	assert.NotContains(t, labels, "DayList", "expected member completion without unrelated scope fallback, got: %v", completionList)
+}
+
+func TestBuildCompletionList_self_generic_field_dot_trigger_suggests_container_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	appSource, position := parseBodyWithCursor(
+		`module app;
+		import std::collections::list;
+
+		struct YearHarness
+		{
+			List{String} input_storage;
+		}
+
+		fn void YearHarness.init(&self, Allocator alloc, int year)
+		{
+			self.input_storage.|||
+		}`,
+	)
+	state.registerDoc("app.c3", appSource)
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+		struct List
+		{
+			Type *entries;
+		}
+
+		fn void List.init(&self, Allocator alloc, sz initial_capacity = 16) {}
+		fn void List.free(&self) {}`,
+	)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "List.init", "expected imported generic methods, got: %v", completionList)
+	assert.Contains(t, labels, "List.free", "expected imported generic methods, got: %v", completionList)
+	assert.NotContains(t, labels, "input_storage", "expected member completion without unrelated scope fallback, got: %v", completionList)
+}
+
+func TestBuildCompletionList_locals_and_generic_methods_inside_pool_block(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+		struct List
+		{
+			Type *entries;
+		}
+
+		fn List* List.tinit(&self, sz initial_capacity = 16) {}
+		fn sz List.len(&self) {}`,
+	)
+
+	t.Run("local variable name", func(t *testing.T) {
+		appSource, position := parseBodyWithCursor(
+			`module app;
+			import std::collections::list;
+
+			struct Answers {}
+
+			fn void render()
+			{
+				@pool()
+				{
+					List{Answers} answers;
+					a|||
+				};
+			}`,
+		)
+		state.registerDoc("app.c3", appSource)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+		labels := completionLabelsByKind(completionList)
+
+		assert.Contains(t, labels["answers"], protocol.CompletionItemKindVariable, "expected @pool local variable, got: %v", completionList)
+	})
+
+	t.Run("local variable methods", func(t *testing.T) {
+		appSource, position := parseBodyWithCursor(
+			`module app;
+			import std::collections::list;
+
+			struct Answers {}
+
+			fn void render()
+			{
+				@pool()
+				{
+					List{Answers} answers;
+					answers.|||
+				};
+			}`,
+		)
+		state.registerDoc("app.c3", appSource)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+		labels := completionLabelsByKind(completionList)
+
+		assert.Contains(t, labels, "List.tinit", "expected @pool List methods, got: %v", completionList)
+		assert.Contains(t, labels, "List.len", "expected @pool List methods, got: %v", completionList)
+	})
 }
 
 func TestBuildCompletionList_stdlib_generic_struct_field_methods_from_cache(t *testing.T) {
@@ -4282,6 +4617,79 @@ fn void render()
 
 	assertCompletionLabels(t, completionList, "height", "width", "x", "y")
 	assertCompletionKind(t, completionList, "height", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_generic_container_method_argument_suggests_element_members(t *testing.T) {
+	appSource, position := parseBodyWithCursor(`module app;
+
+import std::collections::list;
+
+struct Answers
+{
+	int day;
+	String part1;
+	String part2;
+}
+
+fn void render()
+{
+	List{Answers} answers;
+	answers.push({ .||| });
+}`)
+
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+struct List
+{
+	Type *entries;
+}
+
+fn void List.push(&self, Type element)
+{
+}`,
+	)
+	state.registerDoc("app.c3", appSource)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "day", "part1", "part2")
+	assertCompletionKind(t, completionList, "day", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_method_prefix_inside_call_argument_does_not_replace_closing_paren(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct Formatter {}
+
+fn void Formatter.print(&self, String value) {}
+
+struct HitRecord {}
+
+fn String HitRecord.str_view(&self) { return ""; }
+
+fn void render()
+{
+	Formatter fmt;
+	HitRecord hr;
+	fmt.print(hr.str_v|||)
+}`))
+
+	require.Len(t, completionList, 1)
+	assert.Equal(t, "HitRecord.str_view", completionList[0].Label)
+	textEdit, ok := completionList[0].TextEdit.(protocol.TextEdit)
+	require.True(t, ok)
+	assert.Equal(t, "str_view", textEdit.NewText)
+	assert.Equal(t, protocol_utils.NewLSPRange(14, 14, 14, 19), textEdit.Range)
 }
 
 func TestBuildCompletionList_struct_bare_dot_cross_module(t *testing.T) {

@@ -31,7 +31,8 @@ func (s Search) resolveForeachVariableType(variable *symbols.Variable, doc *docu
 		return variable
 	}
 
-	itemType := collectionType.Get().CollectionElementType()
+	collectionTypeValue := s.resolveForeachCollectionAlias(collectionType.Get(), doc.URI, foreachInfo.Get().CollectionRange.End, state)
+	itemType := collectionTypeValue.CollectionElementType()
 	if foreachInfo.Get().ByReference && !itemType.IsPointer() {
 		itemType = itemType.WithAdditionalPointers(1)
 	}
@@ -39,6 +40,58 @@ func (s Search) resolveForeachVariableType(variable *symbols.Variable, doc *docu
 	resolvedVariable := *variable
 	resolvedVariable.Type = itemType
 	return &resolvedVariable
+}
+
+// resolveForeachCollectionAlias unwraps type aliases that name a generic
+// container before foreach derives the element type.
+//
+// A collection declared through `alias DayList = InterfaceList{Day}` carries the
+// local member type `DayList` on the struct field. Iterating over that value
+// should use the resolved container's element type (`Day`), not the alias name
+// itself, otherwise `foreach (day : self.days) day.` completes `InterfaceList`
+// methods.
+func (s Search) resolveForeachCollectionAlias(collectionType symbols.Type, docURI string, position symbols.Position, state *project_state.ProjectState) symbols.Type {
+	for depth := 0; depth < 4; depth++ {
+		definition := s.findTypeAliasDefinition(collectionType, docURI, position, state)
+		if definition.IsNone() || !definition.Get().ResolvesToType() {
+			return collectionType
+		}
+
+		resolvedType := *definition.Get().ResolvedType()
+		if resolvedType.GetName() == collectionType.GetName() && resolvedType.GetModule() == collectionType.GetModule() {
+			return collectionType
+		}
+
+		collectionType = resolvedType
+	}
+
+	return collectionType
+}
+
+// findTypeAliasDefinition resolves the Def symbol for a type name using the
+// type's own module first, then the current module at the foreach collection.
+func (s Search) findTypeAliasDefinition(collectionType symbols.Type, docURI string, position symbols.Position, state *project_state.ProjectState) option.Option[*symbols.Def] {
+	candidates := []string{}
+	if collectionType.GetModule() != "" {
+		candidates = append(candidates, collectionType.GetFullQualifiedName())
+	}
+	if currentModule := currentModuleAtPosition(docURI, position, state); currentModule.IsSome() {
+		moduleName := currentModule.Get().GetModuleString()
+		if moduleName != "" {
+			candidates = append(candidates, moduleName+"::"+collectionType.GetName())
+		}
+	}
+
+	for _, candidate := range candidates {
+		for _, symbol := range state.SearchByFQN(candidate) {
+			definition, ok := symbol.(*symbols.Def)
+			if ok {
+				return option.Some(definition)
+			}
+		}
+	}
+
+	return option.None[*symbols.Def]()
 }
 
 // refineFoundSymbol returns a request-local view of symbol with any delayed
