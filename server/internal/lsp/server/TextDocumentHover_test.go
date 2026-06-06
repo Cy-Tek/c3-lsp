@@ -162,3 +162,71 @@ fn void? test()
 	assert.Contains(t, contents.Value, "int optional_value")
 	assert.NotContains(t, contents.Value, "int? optional_value")
 }
+
+func TestTextDocumentHoverKeepsOptionalTypeAfterNonEscapingCatchCondition(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+struct YearHarness {}
+
+fn void test()
+{
+	YearHarness? year = initialize_year();
+	if (catch err = year)
+	{
+		io::eprintfn("failed: %s", err);
+	}
+	ye|||ar;
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	hover, err := server.TextDocumentHover(nil, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, hover)
+	contents, ok := hover.Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "YearHarness? year")
+}
+
+func TestTextDocumentHoverShowsUnwrappedTypeInsideCatchElseBody(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+struct YearHarness {}
+
+fn void test()
+{
+	YearHarness? year = initialize_year();
+	if (catch err = year)
+	{
+		io::eprintfn("failed: %s", err);
+	}
+	else
+	{
+		ye|||ar;
+	}
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	hover, err := server.TextDocumentHover(nil, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, hover)
+	contents, ok := hover.Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "YearHarness year")
+	assert.NotContains(t, contents.Value, "YearHarness? year")
+}

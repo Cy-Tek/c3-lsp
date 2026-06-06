@@ -125,9 +125,10 @@ func optionalVariableIsUnwrappedInNode(node *sitter.Node, sourceCode []byte, var
 	return false
 }
 
-// ifStatementUnwrapsOptionalAtPosition handles the two C3 flow rules visible to
-// symbol lookup: `if (try value)` unwraps inside the if body, while an escaping
-// `if (catch value)` unwraps after the if statement.
+// ifStatementUnwrapsOptionalAtPosition handles the C3 flow rules visible to
+// symbol lookup: `if (try value)` unwraps inside the if body, `if (catch value)`
+// unwraps inside its else body, and an escaping catch body unwraps after the if
+// statement.
 func ifStatementUnwrapsOptionalAtPosition(ifNode *sitter.Node, sourceCode []byte, variableName string, position symbols.Position) bool {
 	body := firstDirectChildByType(ifNode, "compound_stmt")
 	if body == nil {
@@ -139,11 +140,29 @@ func ifStatementUnwrapsOptionalAtPosition(ifNode *sitter.Node, sourceCode []byte
 		return true
 	}
 
+	if elseBodyRange := ifElseBodyRange(ifNode); elseBodyRange.IsSome() && elseBodyRange.Get().HasPosition(position) && ifConditionCatchUnwrapsVariable(ifNode, sourceCode, variableName) {
+		return true
+	}
+
 	if nodeEndsBeforePosition(ifNode, position) && ifConditionCatchUnwrapsVariable(ifNode, sourceCode, variableName) && optionalFlowBodyEscapes(body, sourceCode) {
 		return true
 	}
 
 	return false
+}
+
+func ifElseBodyRange(ifNode *sitter.Node) option.Option[symbols.Range] {
+	elsePart := firstDirectChildByType(ifNode, "else_part")
+	if elsePart == nil {
+		return option.None[symbols.Range]()
+	}
+
+	body := firstDirectChildByType(elsePart, "compound_stmt")
+	if body == nil {
+		return option.None[symbols.Range]()
+	}
+
+	return option.Some(symbols.NewRangeFromTreeSitterPositions(body.StartPoint(), body.EndPoint()))
 }
 
 func ifConditionTryUnwrapsVariable(ifNode *sitter.Node, sourceCode []byte, variableName string) bool {
@@ -241,11 +260,25 @@ func optionalFlowBodyEscapes(body *sitter.Node, sourceCode []byte) bool {
 			// Rethrow `!` is an expression-level escape in C3. The current CST does
 			// not expose a stable named rethrow node, so keep this textual check local
 			// to expression statements in the catch body.
-			escapes = strings.Contains(node.Content(sourceCode), "!")
+			escapes = strings.Contains(node.Content(sourceCode), "!") || expressionStatementCallsUnreachable(node, sourceCode)
 		}
 	})
 
 	return escapes
+}
+
+func expressionStatementCallsUnreachable(exprStmt *sitter.Node, sourceCode []byte) bool {
+	callsUnreachable := false
+	walkNodes(exprStmt, func(node *sitter.Node) {
+		if callsUnreachable || node.Type() != "call_expr" {
+			return
+		}
+
+		callName := optionalFlowFirstIdentifier(node, sourceCode)
+		callsUnreachable = callName == "unreachable"
+	})
+
+	return callsUnreachable
 }
 
 func firstDirectChildByType(node *sitter.Node, nodeType string) *sitter.Node {

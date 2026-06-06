@@ -268,6 +268,49 @@ fn void test()
 	assert.Equal(t, "int?", variable.GetType().String())
 }
 
+func TestFindSymbolDeclarationInWorkspace_optional_catch_alias_without_escape_keeps_original_optional_after_if(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (catch excuse = optional_value)
+	{
+		io::eprintfn("failed: %s", excuse);
+	}
+	optional_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "catch-tested variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int?", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_catch_else_unwraps_original_inside_else_body(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (catch excuse = optional_value)
+	{
+		io::eprintfn("failed: %s", excuse);
+	}
+	else
+	{
+		optional_va|||lue;
+	}
+}`)
+
+	require.True(t, symbolOption.IsSome(), "catch else variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
 func TestFindSymbolDeclarationInWorkspace_optional_try_and_chain_unwraps_each_original_inside_body(t *testing.T) {
 	source := `module app;
 
@@ -362,6 +405,26 @@ fn void? test()
 }`)
 
 	require.True(t, symbolOption.IsSome(), "catch-rethrown variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_catch_unreachable_unwraps_original_after_if(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (catch optional_value)
+	{
+		unreachable("unexpected excuse");
+	}
+	optional_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "catch-unreachable variable should resolve")
 	variable, ok := symbolOption.Get().(*idx.Variable)
 	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
 	assert.Equal(t, "optional_value", variable.GetName())
