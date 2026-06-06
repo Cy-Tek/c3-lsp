@@ -13,6 +13,12 @@ type FindSymbolsParams struct {
 	docId              string
 	scopedToModulePath option.Option[symbols.ModulePath]
 	position           option.Option[symbols.Position]
+
+	// includeReceiverMethods allows internal semantic lookups to inspect
+	// receiver methods after a caller has already proven it is resolving an
+	// instance-member operation. User-facing scope and module completions leave
+	// this false so `Type.method` symbols do not appear as free functions.
+	includeReceiverMethods bool
 }
 
 // scopedCompletionModule describes a module visible from a completion request
@@ -275,10 +281,13 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 		}
 
 		for _, function := range module.ChildrenFunctions {
+			includeFunctionCompletion := params.includeReceiverMethods || function.FunctionType() != symbols.Method
 			if isForeignModule && function.IsPrivate() {
 				continue
 			}
-			symbolsCollection = append(symbolsCollection, function)
+			if includeFunctionCompletion {
+				symbolsCollection = append(symbolsCollection, function)
+			}
 
 			// Only inspect function bodies in the active document. Module-level
 			// symbols from same-module files are visible, but local variables are

@@ -726,12 +726,8 @@ func (s *Search) BuildCompletionList(
 			return items
 		}
 
-		// Can only read methods if the current type being inspected wasn't the base type of a distinct,
-		// or if it was, then we're currently inspecting an inline distinct INSTANCE and not the type itself, since
-		// methods are scoped to their concrete type names.
-		methodsReadable := fromDistinct == NotFromDistinct || (fromDistinct == InlineDistinct && !membersReadable)
-
 		prevIndexable := prevIndexableOption.Get()
+		methodsReadable := receiverMethodsReadableForCompletion(prevIndexable, membersReadable, fromDistinct)
 		// fmt.Print(prevIndexable.GetName())
 
 		switch prevIndexable.(type) {
@@ -951,6 +947,23 @@ func (s *Search) BuildCompletionList(
 	})
 
 	return items
+}
+
+// receiverMethodsReadableForCompletion reports whether receiver methods may be
+// suggested for the resolved left-hand side of an access expression. Methods are
+// hidden for type/member namespaces, but explicit enum and fault constants are
+// concrete values and can still use their parent receiver methods.
+func receiverMethodsReadableForCompletion(indexable symbols.Indexable, membersReadable bool, fromDistinct int) bool {
+	if fromDistinct == NonInlineDistinct {
+		return false
+	}
+
+	switch indexable.(type) {
+	case *symbols.Enumerator, *symbols.FaultConstant:
+		return true
+	}
+
+	return !membersReadable
 }
 
 // retryWithPlaceholder works around a tree-sitter parsing limitation where
@@ -1272,10 +1285,10 @@ func (s *Search) findParentTypeWithCompletions(
 	symbolsHierarchy := []symbols.Indexable{}
 	prevIndexable := prevIndexableResult.Get()
 
-	// Can only read methods if the current type being inspected wasn't the base type of a distinct,
-	// or if it was, then we're currently inspecting an inline distinct INSTANCE and not the type itself, since
-	// methods are scoped to their concrete type names.
-	methodsReadable := fromDistinct == NotFromDistinct || (fromDistinct == InlineDistinct && !membersReadable)
+	// Receiver methods are only valid when completion starts from a concrete
+	// instance. Type/member namespaces can expose fields, constants, or
+	// enumerators, but not receiver methods.
+	methodsReadable := !membersReadable && (fromDistinct == NotFromDistinct || fromDistinct == InlineDistinct)
 
 	// Use a loop to iteratively resolve and add completions of distincts in a distinct
 	// chain, that is, a distinct of distinct of ... of (base type).

@@ -384,9 +384,10 @@ func (s *Search) findMemberCallableForInitializer(
 	semanticReceiverType := lexicalReceiverSemanticTypeForBareAccess(doc, cursorPosition, receiverName)
 
 	scopeSymbols := s.findSymbolsInScope(FindSymbolsParams{
-		docId:              doc.URI,
-		scopedToModulePath: option.None[symbols.ModulePath](),
-		position:           option.Some(cursorPosition),
+		docId:                  doc.URI,
+		scopedToModulePath:     option.None[symbols.ModulePath](),
+		position:               option.Some(cursorPosition),
+		includeReceiverMethods: true,
 	}, state)
 
 	for _, candidate := range scopeSymbols {

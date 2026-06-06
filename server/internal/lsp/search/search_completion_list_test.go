@@ -1739,37 +1739,18 @@ clr.asso`,
 			expected []protocol.CompletionItem
 		}{
 			{
-				"Find enum methods by type name prefix",
+				"Do not find enum methods by type name prefix",
 				"Color.",
 				[]protocol.CompletionItem{
 					CreateCompletionItem("BLUE", protocol.CompletionItemKindEnumMember, "Enum Value"),
 					CreateCompletionItem("COBALT", protocol.CompletionItemKindEnumMember, "Enum Value"),
-					{
-						Label: "Color.transparentize",
-						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
-						TextEdit: protocol.TextEdit{
-							NewText: "transparentize",
-							Range:   protocol_utils.NewLSPRange(4, 6, 4, 7),
-						},
-						Detail: cast.ToPtr("fn Color(Color self)"),
-					},
 					CreateCompletionItem("GREEN", protocol.CompletionItemKindEnumMember, "Enum Value"),
 					CreateCompletionItem("RED", protocol.CompletionItemKindEnumMember, "Enum Value"),
 				}},
 			{
-				"Find matching enum method by type name prefix",
+				"Do not find matching enum method by type name prefix",
 				"Color.transpa",
-				[]protocol.CompletionItem{
-					{
-						Label: "Color.transparentize",
-						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
-						TextEdit: protocol.TextEdit{
-							NewText: "transparentize",
-							Range:   protocol_utils.NewLSPRange(4, 6, 4, 13),
-						},
-						Detail: cast.ToPtr("fn Color(Color self)"),
-					},
-				},
+				nil,
 			},
 			{
 				"Find enum methods with explicit enum value prefix",
@@ -2816,7 +2797,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 			}},
 		{
-			name: "Finds struct member but only its own methods on top-level type of inline typedef of inline typedef of struct",
+			name: "Finds struct member but no methods on top-level type of inline typedef of inline typedef of struct",
 			input: `
 			typedef Abc = inline Struct;
 			typedef AbcAbc = inline Abc;
@@ -2825,15 +2806,6 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			`,
 			expression: "AbcAbc.",
 			expected: []protocol.CompletionItem{
-				{
-					Label:  "AbcAbc.distdistmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(AbcAbc self)"),
-					TextEdit: protocol.TextEdit{
-						NewText: "distdistmethod",
-						Range:   protocol_utils.NewLSPRange(21, 7, 21, 8),
-					},
-					Documentation: nil},
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 			}},
 		{
@@ -2848,7 +2820,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 			}},
 		{
-			name: "Finds struct member but only its own methods on top-level type of inline typedef of inline typedef of struct def alias",
+			name: "Finds struct member but no methods on top-level type of inline typedef of inline typedef of struct def alias",
 			input: `
 			typedef Abc = inline StructAlias;
 			typedef AbcAbc = inline Abc;
@@ -2857,15 +2829,6 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			`,
 			expression: "AbcAbc.",
 			expected: []protocol.CompletionItem{
-				{
-					Label:  "AbcAbc.distdistmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(AbcAbc self)"),
-					TextEdit: protocol.TextEdit{
-						NewText: "distdistmethod",
-						Range:   protocol_utils.NewLSPRange(21, 7, 21, 8),
-					},
-					Documentation: nil},
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 			}},
 	}
@@ -3946,6 +3909,106 @@ func TestBuildCompletionList_module_path_prefix_filters_exact_members(t *testing
 	assert.Contains(t, labels, "quit", "expected exact module function, got: %v", completionList)
 	assert.Contains(t, labels["quit"], protocol.CompletionItemKindFunction)
 	assert.NotContains(t, labels, "sdl3::event_type")
+}
+
+func TestBuildCompletionList_module_path_excludes_receiver_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"io.c3",
+		`module std::io;
+
+		struct BitReader {}
+
+		fn void printn() {}
+		fn void BitReader.clear(BitReader* self) {}
+		fn void BitReader.read_bits(BitReader* self) {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+	import std::io;
+
+	fn void main() {
+		io::|||
+	}`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "BitReader", "expected exact module type, got: %v", completionList)
+	assert.Contains(t, labels, "printn", "expected exact module function, got: %v", completionList)
+	assert.NotContains(t, labels, "BitReader.clear")
+	assert.NotContains(t, labels, "BitReader.read_bits")
+}
+
+func TestBuildCompletionList_scope_excludes_receiver_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+
+	struct BitReader {}
+
+	fn void BitReader.clear(BitReader* self) {}
+	fn void BitReader.read_bits(BitReader* self) {}
+
+	fn void main() {
+		Bit|||
+	}`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "BitReader", "expected type completion, got: %v", completionList)
+	assert.NotContains(t, labels, "BitReader.clear")
+	assert.NotContains(t, labels, "BitReader.read_bits")
+}
+
+func TestBuildCompletionList_type_access_excludes_receiver_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+
+	struct BitReader
+	{
+		int cursor;
+	}
+
+	fn void BitReader.clear(BitReader* self) {}
+
+	fn void main() {
+		BitReader.|||
+	}`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "cursor", "existing type-member completions should remain, got: %v", completionList)
+	assert.NotContains(t, labels, "BitReader.clear")
 }
 
 func TestBuildCompletionList_module_path_uppercase_prefix_keeps_exact_struct(t *testing.T) {
