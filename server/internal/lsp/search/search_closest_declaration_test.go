@@ -151,6 +151,302 @@ fn void ColorBuffer.clear_color(&self, uint color) {
 	assert.Equal(t, idx.NewRange(6, 11, 6, 16), variable.GetIdRange())
 }
 
+func TestFindSymbolDeclarationInWorkspace_optional_try_alias_has_unwrapped_type(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (try unwrapped_value = optional_value)
+	{
+		unwrapped_va|||lue;
+	}
+}`)
+
+	require.True(t, symbolOption.IsSome(), "try alias should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "unwrapped_value", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_catch_alias_has_fault_type(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (catch excuse = optional_value)
+	{
+		exc|||use;
+	}
+}`)
+
+	require.True(t, symbolOption.IsSome(), "catch alias should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "excuse", variable.GetName())
+	assert.Equal(t, "fault", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_try_condition_unwraps_original_inside_body(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (try optional_value)
+	{
+		optional_va|||lue;
+	}
+}`)
+
+	require.True(t, symbolOption.IsSome(), "try condition variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_try_condition_does_not_unwrap_after_body(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (try optional_value)
+	{
+		optional_value;
+	}
+	optional_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "optional variable should resolve after try body")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int?", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_catch_escape_unwraps_original_after_if(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void? test()
+{
+	int? optional_value = maybe();
+	if (catch excuse = optional_value)
+	{
+		return excuse~;
+	}
+	optional_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "catch-handled variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_catch_without_escape_keeps_original_optional_after_if(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (catch optional_value)
+	{
+		optional_value;
+	}
+	optional_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "catch-tested variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int?", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_try_and_chain_unwraps_each_original_inside_body(t *testing.T) {
+	source := `module app;
+
+fn void test()
+{
+	int? first_optional = maybe();
+	int? second_optional = maybe();
+	if (try first_optional && try second_optional && 5 > 2)
+	{
+		first_op|||tional;
+	}
+}`
+	firstOption := SearchUnderCursor_ClosestDecl(source)
+	require.True(t, firstOption.IsSome(), "first try condition variable should resolve")
+	firstVariable, ok := firstOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", firstOption.Get())
+	assert.Equal(t, "first_optional", firstVariable.GetName())
+	assert.Equal(t, "int", firstVariable.GetType().String())
+
+	secondOption := SearchUnderCursor_ClosestDecl(strings.Replace(source, "first_op|||tional", "second_op|||tional", 1))
+	require.True(t, secondOption.IsSome(), "second try condition variable should resolve")
+	secondVariable, ok := secondOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", secondOption.Get())
+	assert.Equal(t, "second_optional", secondVariable.GetName())
+	assert.Equal(t, "int", secondVariable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_try_alias_from_function_call_has_return_type(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn int? read_byte()
+{
+	return 1;
+}
+
+fn void test()
+{
+	if (try byte = read_byte())
+	{
+		by|||te;
+	}
+}`)
+
+	require.True(t, symbolOption.IsSome(), "try alias from call should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "byte", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_chained_try_aliases_have_unwrapped_types(t *testing.T) {
+	source := `module app;
+
+fn int? read_byte()
+{
+	return 1;
+}
+
+fn void test()
+{
+	if (try first = read_byte() && try second = read_byte())
+	{
+		fir|||st;
+	}
+}`
+	firstOption := SearchUnderCursor_ClosestDecl(source)
+	require.True(t, firstOption.IsSome(), "first try alias should resolve")
+	firstVariable, ok := firstOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", firstOption.Get())
+	assert.Equal(t, "first", firstVariable.GetName())
+	assert.Equal(t, "int", firstVariable.GetType().String())
+
+	secondOption := SearchUnderCursor_ClosestDecl(strings.Replace(source, "fir|||st", "sec|||ond", 1))
+	require.True(t, secondOption.IsSome(), "second try alias should resolve")
+	secondVariable, ok := secondOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", secondOption.Get())
+	assert.Equal(t, "second", secondVariable.GetName())
+	assert.Equal(t, "int", secondVariable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_catch_rethrow_unwraps_original_after_if(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void? test()
+{
+	int? optional_value = maybe();
+	if (catch optional_value)
+	{
+		optional_value!;
+	}
+	optional_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "catch-rethrown variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_catch_macro_does_not_unwrap_original(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	fault excuse = @catch(optional_value);
+	if (excuse)
+	{
+		excuse;
+	}
+	optional_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "@catch-tested variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int?", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_ok_macro_does_not_unwrap_original(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	bool result_found = @ok(optional_value);
+	if (result_found)
+	{
+		optional_va|||lue;
+	}
+}`)
+
+	require.True(t, symbolOption.IsSome(), "@ok-tested variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "optional_value", variable.GetName())
+	assert.Equal(t, "int?", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_fallback_result_uses_declared_regular_type(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn int? foo_may_error()
+{
+	return 1;
+}
+
+fn void test()
+{
+	int regular_value = foo_may_error() ?? -1;
+	regular_va|||lue;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "fallback-assigned variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "regular_value", variable.GetName())
+	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_expression_result_uses_declared_optional_type(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+fn void test()
+{
+	int? first_optional = 7;
+	int? second_optional = first_optional + 1;
+	second_op|||tional;
+}`)
+
+	require.True(t, symbolOption.IsSome(), "optional expression variable should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "second_optional", variable.GetName())
+	assert.Equal(t, "int?", variable.GetType().String())
+}
+
 /*
 func initTestEnv() (*project_state.ProjectState, map[string]document.Document) {
 	parser := createParser()

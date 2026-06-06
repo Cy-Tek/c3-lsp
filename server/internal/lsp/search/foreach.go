@@ -101,13 +101,16 @@ func (s Search) findTypeAliasDefinition(collectionType symbols.Type, docURI stri
 // workspace-level lookup. LSP handlers should pass found symbols through this
 // helper before presenting hover, completion details, definition metadata, or
 // using the symbol as the base of an access path.
-func (s Search) refineFoundSymbol(symbol symbols.Indexable, doc *document.Document, state *project_state.ProjectState, debugger FindDebugger) symbols.Indexable {
+func (s Search) refineFoundSymbol(symbol symbols.Indexable, doc *document.Document, state *project_state.ProjectState, position symbols.Position, debugger FindDebugger) symbols.Indexable {
 	variable, ok := symbol.(*symbols.Variable)
 	if !ok {
 		return symbol
 	}
 
-	return s.resolveForeachVariableType(variable, doc, state, debugger)
+	variable = s.resolveForeachVariableType(variable, doc, state, debugger)
+	variable = s.resolveOptionalFlowVariableType(variable, doc, state, debugger)
+	variable = s.refineOptionalVariableTypeAtPosition(variable, doc, position)
+	return variable
 }
 
 // resolveForeachCollectionType resolves the expression after `:` in a foreach

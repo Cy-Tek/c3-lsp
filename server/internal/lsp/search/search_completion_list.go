@@ -935,7 +935,7 @@ func (s *Search) BuildCompletionList(
 					Detail:        GetCompletionDetail(storedIdentifier),
 				})
 			} else {
-				completionSymbol := s.refineFoundSymbol(storedIdentifier, doc, state, FindDebugger{depth: 0})
+				completionSymbol := s.refineFoundSymbol(storedIdentifier, doc, state, ctx.Position, FindDebugger{depth: 0})
 				items = append(items, protocol.CompletionItem{
 					Label:         completionSymbol.GetName(),
 					Kind:          cast.ToPtr(completionSymbol.GetKind()),

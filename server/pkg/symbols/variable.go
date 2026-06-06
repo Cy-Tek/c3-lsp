@@ -34,10 +34,37 @@ type ForeachInfo struct {
 	ByReference bool
 }
 
+// OptionalFlowKind describes a local introduced by optional control flow.
+type OptionalFlowKind string
+
+const (
+	// OptionalFlowTryAlias is a local introduced by `if (try value = optional)`.
+	OptionalFlowTryAlias OptionalFlowKind = "try_alias"
+)
+
+// OptionalFlowInfo records the source optional expression that produced a
+// flow-scoped local.
+//
+// Parser extraction can identify the introduced identifier and the expression
+// being unwrapped, but the expression's semantic type may depend on workspace
+// lookup. Search uses this metadata to refine the placeholder variable type
+// when the symbol is requested.
+type OptionalFlowInfo struct {
+	// Kind identifies which optional construct introduced this local.
+	Kind OptionalFlowKind
+
+	// SourceExpression is the optional expression being unwrapped.
+	SourceExpression string
+
+	// SourceRange is the source range occupied by SourceExpression.
+	SourceRange Range
+}
+
 type Variable struct {
-	Type    Type
-	Arg     ArgInfo
-	Foreach option.Option[ForeachInfo]
+	Type         Type
+	Arg          ArgInfo
+	Foreach      option.Option[ForeachInfo]
+	OptionalFlow option.Option[OptionalFlowInfo]
 	BaseIndexable
 }
 
@@ -68,6 +95,20 @@ func NewForeachVariable(name string, variableType Type, foreachInfo ForeachInfo,
 	return variable
 }
 
+// NewOptionalFlowVariable creates a local introduced by optional control-flow
+// syntax such as `if (try value = optional)`.
+//
+// The variableType may be a placeholder because the source expression often
+// needs full project state to resolve. The OptionalFlow metadata gives Search
+// enough context to replace that placeholder with the unwrapped source type at
+// request time.
+func NewOptionalFlowVariable(name string, variableType Type, optionalFlowInfo OptionalFlowInfo, module string, docId string, idRange Range, docRange Range) Variable {
+	variable := NewVariable(name, variableType, module, docId, idRange, docRange)
+	variable.OptionalFlow = option.Some(optionalFlowInfo)
+
+	return variable
+}
+
 func NewConstant(name string, variableType Type, module string, docId string, idRange Range, docRange Range) Variable {
 	return Variable{
 		Type: variableType,
@@ -94,6 +135,17 @@ func (v *Variable) HasForeachInfo() bool {
 // GetForeachInfo returns metadata for foreach-introduced locals.
 func (v *Variable) GetForeachInfo() option.Option[ForeachInfo] {
 	return v.Foreach
+}
+
+// HasOptionalFlowInfo reports whether this variable came from optional
+// control-flow syntax and should be refined by Search.
+func (v *Variable) HasOptionalFlowInfo() bool {
+	return v.OptionalFlow.IsSome()
+}
+
+// GetOptionalFlowInfo returns metadata for optional-flow-introduced locals.
+func (v *Variable) GetOptionalFlowInfo() option.Option[OptionalFlowInfo] {
+	return v.OptionalFlow
 }
 
 func (v *Variable) SetArgInfo(arg ArgInfo) {

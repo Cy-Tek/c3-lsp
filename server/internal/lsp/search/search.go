@@ -70,6 +70,7 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 			searchResult.result.Get(),
 			doc,
 			state,
+			position,
 			FindDebugger{enabled: self.debugEnabled, depth: 0},
 		))
 	}
@@ -99,7 +100,7 @@ func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParam
 		return option.None[protocol.Hover]()
 	}
 
-	foundSymbol := s.refineFoundSymbol(foundSymbolOption.Get(), doc, state, FindDebugger{depth: 0})
+	foundSymbol := s.refineFoundSymbol(foundSymbolOption.Get(), doc, state, pos, FindDebugger{depth: 0})
 
 	// expected behaviour:
 	// hovering on variables: display variable type + any description

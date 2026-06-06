@@ -3468,6 +3468,40 @@ func TestBuildCompletionList_self_generic_field_dot_trigger_suggests_container_m
 	assert.NotContains(t, labels, "input_storage", "expected member completion without unrelated scope fallback, got: %v", completionList)
 }
 
+func TestBuildCompletionList_optional_try_alias_completion_uses_unwrapped_type(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (try unwrapped_value = optional_value)
+	{
+		unwrapped_va|||;
+	}
+}`))
+
+	require.Len(t, completionList, 1)
+	assert.Equal(t, "unwrapped_value", completionList[0].Label)
+	assert.Equal(t, "int", *completionList[0].Detail)
+}
+
+func TestBuildCompletionList_optional_catch_alias_completion_uses_fault_type(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (catch excuse = optional_value)
+	{
+		exc|||;
+	}
+}`))
+
+	require.Len(t, completionList, 1)
+	assert.Equal(t, "excuse", completionList[0].Label)
+	assert.Equal(t, "fault", *completionList[0].Detail)
+}
+
 func TestBuildCompletionList_locals_and_generic_methods_inside_pool_block(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()

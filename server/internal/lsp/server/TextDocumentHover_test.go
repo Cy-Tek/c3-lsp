@@ -101,3 +101,64 @@ fn InterfaceList* InterfaceList.tinit(&self, sz initial_capacity = 16) {}`)
 	assert.Contains(t, contents.Value, "```c3\nfn InterfaceList* InterfaceList.tinit(InterfaceList* self, sz initial_capacity = 16)\n```")
 	assert.Contains(t, contents.Value, "### Documentation\n\nInitialize the list using the temp allocator.")
 }
+
+func TestTextDocumentHoverShowsUnwrappedTypeInsideTryConditionBody(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+fn void test()
+{
+	int? optional_value = maybe();
+	if (try optional_value)
+	{
+		optional_va|||lue;
+	}
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	hover, err := server.TextDocumentHover(nil, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, hover)
+	contents, ok := hover.Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "int optional_value")
+	assert.NotContains(t, contents.Value, "int? optional_value")
+}
+
+func TestTextDocumentHoverShowsUnwrappedTypeAfterEscapingCatchCondition(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+fn void? test()
+{
+	int? optional_value = maybe();
+	if (catch excuse = optional_value)
+	{
+		return excuse~;
+	}
+	optional_va|||lue;
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	hover, err := server.TextDocumentHover(nil, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, hover)
+	contents, ok := hover.Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "int optional_value")
+	assert.NotContains(t, contents.Value, "int? optional_value")
+}

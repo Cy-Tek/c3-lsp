@@ -74,6 +74,17 @@ func (t Type) WithAdditionalPointers(count int) Type {
 	return t
 }
 
+// WithoutOptional returns a copy of t with the optional marker removed.
+//
+// C3 flow constructs such as `if (try value)` and escaping `if (catch value)`
+// make an Optional behave as its underlying result type in a limited scope. The
+// indexed declaration still stores the syntactic type, while request-time
+// lookup uses this helper to present the effective type at the cursor.
+func (t Type) WithoutOptional() Type {
+	t.optional = false
+	return t
+}
+
 // WithDerivedShapeFrom returns a copy of t with the pointer, optional, and
 // collection modifiers from template layered onto it.
 //

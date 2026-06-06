@@ -294,6 +294,7 @@ func (p *Parser) FindVariableDeclarations(node *sitter.Node, moduleName string, 
 	}
 
 	variables = append(variables, p.findForeachVariables(node, currentModule, docId, sourceCode)...)
+	variables = append(variables, p.findOptionalFlowVariables(node, currentModule, docId, sourceCode)...)
 
 	return variables
 }
