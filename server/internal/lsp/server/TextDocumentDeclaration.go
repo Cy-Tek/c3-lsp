@@ -9,6 +9,9 @@ import (
 
 // Support "Go to declaration"
 func (h *Server) TextDocumentDeclaration(context *glsp.Context, params *protocol.DeclarationParams) (any, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	identifierOption := h.search.FindSymbolDeclarationInWorkspace(
 		utils.NormalizePath(params.TextDocument.URI),
 		symbols.NewPositionFromLSPPosition(params.Position),

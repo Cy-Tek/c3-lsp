@@ -120,6 +120,29 @@ func TestExtractSymbols_find_variables(t *testing.T) {
 		assert.Equal(t, idx.NewRange(8, 18, 8, 31), variable.GetDocumentRange(), "variable declaration range")
 	})
 
+	t.Run("finds constants declared inside function", func(t *testing.T) {
+		source := `module app;
+
+fn void main() {
+	const int MAX_FAILURES = 10;
+	MAX_FAILURES;
+}`
+		doc := document.NewDocument("x", source)
+		parser := createParser()
+		symbols, _ := parser.ParseSymbols(&doc)
+
+		function := symbols.Get("app").GetChildrenFunctionByName("main")
+		require.True(t, function.IsSome())
+
+		constant := function.Get().Variables["MAX_FAILURES"]
+		require.NotNil(t, constant, "Couldnt find constant 'MAX_FAILURES' inside function")
+		assert.Equal(t, "MAX_FAILURES", constant.GetName(), "constant name")
+		assert.Equal(t, "int", constant.GetType().String(), "constant type")
+		assert.True(t, constant.IsConstant(), "local const should keep constant completion kind")
+		assert.Equal(t, idx.NewRange(3, 11, 3, 23), constant.GetIdRange(), "constant identifier range")
+		assert.Equal(t, idx.NewRange(3, 1, 3, 28), constant.GetDocumentRange(), "constant declaration range")
+	})
+
 	t.Run("finds multiple local variables declared in single sentence", func(t *testing.T) {
 		symbols, _ := parser.ParseSymbols(&doc)
 

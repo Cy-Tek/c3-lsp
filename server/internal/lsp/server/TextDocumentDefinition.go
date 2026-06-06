@@ -9,6 +9,9 @@ import (
 
 // Returns: Location | []Location | []LocationLink | nil
 func (h *Server) TextDocumentDefinition(context *glsp.Context, params *protocol.DefinitionParams) (any, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	identifierOption := h.search.FindSymbolDeclarationInWorkspace(
 		utils.NormalizePath(params.TextDocument.URI),
 		symbols.NewPositionFromLSPPosition(params.Position),

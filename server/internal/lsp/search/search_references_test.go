@@ -196,6 +196,94 @@ fn int read_other()
 	}}, state.state.GetUsageIndex().UnresolvedInDocument("other.c3"))
 }
 
+func TestFindReferencesInWorkspace_moduleQualifiedFunctionCallReturnsCallSite(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("core.c3", `module sdl3;
+
+typedef Window = void;
+bitstruct WindowFlags : ulong
+{
+	bool hidden : 0;
+	bool borderless : 4;
+}
+
+fn Window*? create_window(
+	ZString title,
+	int w,
+	int h,
+	WindowFlags flags
+) @maydiscard
+{
+	return null;
+}`)
+
+	appSource, position := parseBodyWithCursor(`module gfx;
+import sdl3;
+
+Window* window = null;
+int window_width = 800;
+int window_height = 600;
+
+fn void? initialize_sdl()
+{
+	window = sdl3::|||create_window(
+		"Graphics Programming from Scratch",
+		window_width,
+		window_height,
+		{ .hidden, .borderless }
+	)!;
+}`)
+	state.registerDoc("main.c3", appSource)
+
+	refs := search.FindReferencesInWorkspace("main.c3", position, false, &state.state)
+
+	assertReferenceRanges(t, refs, []referenceExpectation{
+		{docID: "main.c3", range_: findRange(appSource, "create_window")},
+	})
+}
+
+func TestFindReferencesInWorkspace_moduleQualifiedFunctionSearchesAllModuleFragments(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("init.c3", `module sdl3;
+
+fn void init()
+{
+}`)
+	state.registerDoc("quit.c3", `module sdl3;
+
+fn void quit()
+{
+}`)
+	state.registerDoc("core.c3", `module sdl3;
+
+typedef Window = void;
+
+fn Window*? create_window()
+{
+	return null;
+}`)
+
+	appSource, position := parseBodyWithCursor(`module gfx;
+import sdl3;
+
+fn void? initialize_sdl()
+{
+	sdl3::|||create_window()!;
+}`)
+	state.registerDoc("main.c3", appSource)
+
+	for range 100 {
+		refs := search.FindReferencesInWorkspace("main.c3", position, false, &state.state)
+		assertReferenceRanges(t, refs, []referenceExpectation{
+			{docID: "main.c3", range_: findRange(appSource, "create_window")},
+		})
+	}
+}
+
 func TestFindReferencesInWorkspace_enum_member_references(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()

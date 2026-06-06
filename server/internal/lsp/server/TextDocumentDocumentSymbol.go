@@ -15,6 +15,9 @@ import (
 // The server derives the tree from the parser's module hierarchy and returns
 // modules as top-level document symbols.
 func (h *Server) TextDocumentDocumentSymbol(context *glsp.Context, params *protocol.DocumentSymbolParams) (any, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	docID := utils.NormalizePath(params.TextDocument.URI)
 
 	return documentSymbolsForDocument(h.state, docID), nil

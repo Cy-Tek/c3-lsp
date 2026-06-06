@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pherrymason/c3-lsp/internal/lsp/project_state"
@@ -50,6 +53,66 @@ fn void main()
 	require.True(t, ok, "expected bitstruct member, got %T", symbolOption.Get())
 	assert.Equal(t, "borderless", member.GetName())
 	assert.Equal(t, findRange(source, "borderless"), member.GetIdRange())
+}
+
+func TestFindSymbolDeclarationInWorkspace_concurrentRefreshDoesNotLoseModulePathDefinition(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("sdl3.c3", `module sdl3;
+
+fn void create_window()
+{
+}`)
+
+	appSource, position := parseBodyWithCursor(`module app;
+import sdl3;
+
+fn void render()
+{
+	sdl3::create_wi|||ndow();
+	int body_only = 1;
+}`)
+	state.registerDoc("app.c3", appSource)
+
+	const iterations = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var missed atomic.Int32
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+
+		for i := range iterations {
+			nextSource := strings.Replace(appSource, "int body_only = 1;", fmt.Sprintf("int body_only = %d;", i), 1)
+			refreshTestDocument(&state, "app.c3", nextSource)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+
+		for range iterations {
+			unlockState := state.state.LockRead()
+			symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+			unlockState()
+			if symbolOption.IsNone() || symbolOption.Get().GetName() != "create_window" {
+				missed.Add(1)
+			}
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+
+	assert.Zero(t, missed.Load(), "definition lookup should stay stable during unrelated body-only reparses")
+}
+
+func refreshTestDocument(state *TestState, docID string, source string) {
+	doc := document.NewDocument(docID, source)
+	state.state.RefreshDocumentIdentifiers(&doc, &state.parser)
 }
 
 func TestFindSymbolDeclarationInWorkspace_foreach_pointer_item_from_generic_alias_member(t *testing.T) {

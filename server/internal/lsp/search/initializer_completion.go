@@ -40,6 +40,13 @@ type initializerTypeContext struct {
 	position symbols.Position
 }
 
+// initializerCallable records a resolved call target plus whether the source
+// syntax already supplies the method receiver before the call parentheses.
+type initializerCallable struct {
+	function            *symbols.Function
+	hasImplicitReceiver bool
+}
+
 // buildInitializerCompletionItems returns struct or bitstruct member
 // completions when the cursor is inside a dot-designated `{ ... }` initializer
 // and the initializer's target type can be inferred from the left-hand
@@ -261,12 +268,15 @@ func (s *Search) inferInitializerTypeFromCallArgument(
 	}
 
 	argumentIndex := argumentIndexBeforeInitializer(source, callParenOffset+1, openBraceOffset)
-	function, ok := s.findCallableForInitializer(doc, cursorPosition, callee, state)
+	callable, ok := s.findCallableForInitializer(doc, cursorPosition, callee, state)
 	if !ok {
 		return initializerTypeContext{}, false
 	}
+	if callable.hasImplicitReceiver {
+		argumentIndex++
+	}
 
-	arguments := function.GetArguments()
+	arguments := callable.function.GetArguments()
 	if argumentIndex < 0 || argumentIndex >= len(arguments) {
 		return initializerTypeContext{}, false
 	}
@@ -296,7 +306,11 @@ func (s *Search) findCallableForInitializer(
 	cursorPosition symbols.Position,
 	callee string,
 	state *l.ProjectState,
-) (*symbols.Function, bool) {
+) (initializerCallable, bool) {
+	if callable, ok := s.findMemberCallableForInitializer(doc, cursorPosition, callee, state); ok {
+		return callable, true
+	}
+
 	scopedModulePath := option.None[symbols.ModulePath]()
 	calleeName := callee
 	if strings.Contains(callee, "::") {
@@ -318,11 +332,94 @@ func (s *Search) findCallableForInitializer(
 		}
 
 		if function.GetName() == calleeName || function.GetMethodName() == calleeName || function.GetFullName() == calleeName {
-			return function, true
+			return initializerCallable{function: function}, true
 		}
 	}
 
-	return nil, false
+	return initializerCallable{}, false
+}
+
+// findMemberCallableForInitializer resolves call syntax like
+// `value.method({ .field })`. The receiver expression before the final dot is
+// already supplied by member-call syntax, so the first initializer argument maps
+// to the method parameter after `self`.
+func (s *Search) findMemberCallableForInitializer(
+	doc *document.Document,
+	cursorPosition symbols.Position,
+	callee string,
+	state *l.ProjectState,
+) (initializerCallable, bool) {
+	receiverExpr, methodName, ok := splitMemberCallCallee(callee)
+	if !ok {
+		return initializerCallable{}, false
+	}
+
+	receiverName := receiverExpr
+	if lastDot := strings.LastIndex(receiverName, "."); lastDot >= 0 {
+		receiverName = receiverName[lastDot+1:]
+	}
+	receiverType := lexicalReceiverTypeForBareAccess(doc, cursorPosition, receiverName)
+	if receiverType.IsNone() {
+		return initializerCallable{}, false
+	}
+
+	scopeSymbols := s.findSymbolsInScope(FindSymbolsParams{
+		docId:              doc.URI,
+		scopedToModulePath: option.None[symbols.ModulePath](),
+		position:           option.Some(cursorPosition),
+	}, state)
+
+	for _, candidate := range scopeSymbols {
+		function, ok := candidate.(*symbols.Function)
+		if !ok || function.GetMethodName() != methodName {
+			continue
+		}
+		if initializerMethodReceiverMatches(function, receiverType.Get()) {
+			return initializerCallable{
+				function:            function,
+				hasImplicitReceiver: true,
+			}, true
+		}
+	}
+
+	return initializerCallable{}, false
+}
+
+// splitMemberCallCallee separates `receiver.method` without treating
+// module-qualified function calls such as `sdl3::create_window` as member calls.
+func splitMemberCallCallee(callee string) (string, string, bool) {
+	lastDot := strings.LastIndex(callee, ".")
+	if lastDot <= 0 || lastDot == len(callee)-1 {
+		return "", "", false
+	}
+
+	return callee[:lastDot], callee[lastDot+1:], true
+}
+
+// initializerMethodReceiverMatches compares the textual receiver type recovered
+// from source against a method's parsed receiver identifier. Both may be module
+// qualified, so leaf-name matches are accepted after exact matches.
+func initializerMethodReceiverMatches(function *symbols.Function, receiverType string) bool {
+	methodReceiver := strings.TrimRight(function.GetTypeIdentifier(), "*?")
+	receiverType = strings.TrimRight(receiverType, "*?")
+	if methodReceiver == "" || receiverType == "" {
+		return false
+	}
+	if methodReceiver == receiverType {
+		return true
+	}
+
+	return leafIdentifier(methodReceiver) == leafIdentifier(receiverType)
+}
+
+// leafIdentifier removes a module qualifier from a type or symbol name so
+// receiver matching can compare imported and unqualified spellings.
+func leafIdentifier(typeName string) string {
+	if lastSep := strings.LastIndex(typeName, "::"); lastSep >= 0 {
+		return typeName[lastSep+2:]
+	}
+
+	return typeName
 }
 
 // findAggregateType resolves an expected initializer type to the corresponding

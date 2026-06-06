@@ -98,6 +98,39 @@ fn void draw()
 	assert.Equal(t, "Rect* rect", signature.Parameters[0].Label)
 }
 
+func TestTextDocumentSignatureHelpShowsDefaultArguments(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+struct ColorBuffer {}
+
+fn void ColorBuffer.draw_grid(ColorBuffer* self, int size = 10) {}
+
+fn void render()
+{
+	ColorBuffer color_buffer;
+	color_buffer.draw_grid(|||)
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	signatureHelp, err := server.TextDocumentSignatureHelp(nil, &protocol.SignatureHelpParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, signatureHelp)
+	require.Len(t, signatureHelp.Signatures, 1)
+
+	signature := signatureHelp.Signatures[0]
+	assert.Equal(t, "app::ColorBuffer.draw_grid(int size = 10)", signature.Label)
+	assert.Len(t, signature.Parameters, 1)
+	assert.Equal(t, "int size = 10", signature.Parameters[0].Label)
+}
+
 func TestTextDocumentDocumentHighlightReturnsSameDocumentOccurrences(t *testing.T) {
 	server := newUsageTestServer(t)
 	source, position := parseUsageBodyWithCursor(`module app;

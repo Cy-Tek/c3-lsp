@@ -16,7 +16,8 @@ import (
 //
 // This deliberately stays narrow: it scans only text before the cursor and only
 // recognizes obvious C3 local declarations where the receiver identifier is the
-// declared name. It is a recovery seam for incomplete-code states where parser
+// declared name, plus method `self` parameters whose type is carried by the
+// method receiver. It is a recovery seam for incomplete-code states where parser
 // symbol extraction has lost function-local variables; ambiguous cases return
 // None so callers can fall back to parser-backed lookup.
 func lexicalReceiverTypeForBareAccess(doc *document.Document, cursorPos symbols.Position, receiver string) option.Option[string] {
@@ -30,8 +31,34 @@ func lexicalReceiverTypeForBareAccess(doc *document.Document, cursorPos symbols.
 	}
 
 	beforeCursor := doc.SourceCode.Text[:cursorOffset]
+	if receiver == "self" {
+		if receiverType := lexicalSelfReceiverTypeForBareAccess(beforeCursor); receiverType.IsSome() {
+			return receiverType
+		}
+	}
+
 	declarationPattern := regexp.MustCompile(`(?m)([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*[\*\?])?)\s+` + regexp.QuoteMeta(receiver) + `\s*(?:[=;,)])`)
 	matches := declarationPattern.FindAllStringSubmatch(beforeCursor, -1)
+	if len(matches) == 0 {
+		return option.None[string]()
+	}
+
+	typeName := strings.TrimSpace(matches[len(matches)-1][1])
+	typeName = strings.TrimRight(typeName, "*?")
+	if typeName == "" {
+		return option.None[string]()
+	}
+
+	return option.Some(typeName)
+}
+
+// lexicalSelfReceiverTypeForBareAccess finds the receiver type from the nearest
+// method declaration before a bare `self.` completion. Method parameters may be
+// written as `&self`, so there is no local `Type self` declaration for the
+// ordinary lexical declaration scan to find; the type lives in `Type.method`.
+func lexicalSelfReceiverTypeForBareAccess(beforeCursor string) option.Option[string] {
+	methodPattern := regexp.MustCompile(`(?ms)(?:^|\n)\s*(?:fn|macro)\s+[^{;\n]*?([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*[\*\?])?)\s*\.\s*[@$#]?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*(?:&\s*)?self(?:\s*[,)]|$)`)
+	matches := methodPattern.FindAllStringSubmatch(beforeCursor, -1)
 	if len(matches) == 0 {
 		return option.None[string]()
 	}

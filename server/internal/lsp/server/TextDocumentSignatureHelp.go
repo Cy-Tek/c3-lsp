@@ -13,6 +13,9 @@ import (
 
 // textDocument/signatureHelp: {"context":{"isRetrigger":false,"triggerCharacter":"(","triggerKind":2},"position":{"character":20,"line":8},"textDocument":{"uri":"file:///Volumes/Development/raul/projects/game-dev/raul-game-project/murder-c3/src/main.c3"}}
 func (h *Server) TextDocumentSignatureHelp(context *glsp.Context, params *protocol.SignatureHelpParams) (*protocol.SignatureHelp, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	// Rewind position after previous "("
 	docId := utils.NormalizePath(params.TextDocument.URI)
 	doc := h.state.GetDocument(docId)
@@ -83,7 +86,7 @@ func signatureHelpParameters(function *symbols.Function, omitImplicitReceiver bo
 	}
 
 	for _, arg := range args {
-		label := arg.GetType().String() + " " + arg.GetName()
+		label := signatureHelpParameterLabel(arg)
 		argsToStringify = append(argsToStringify, label)
 		parameters = append(
 			parameters,
@@ -97,6 +100,19 @@ func signatureHelpParameters(function *symbols.Function, omitImplicitReceiver bo
 	}
 
 	return argsToStringify, parameters
+}
+
+// signatureHelpParameterLabel formats one parsed function argument for the LSP
+// signature-help surface. It includes default values because signature help is
+// often the only visible function signature while a user is filling in a call,
+// and those defaults describe which arguments can be omitted or overridden.
+func signatureHelpParameterLabel(arg *symbols.Variable) string {
+	label := arg.GetType().String() + " " + arg.GetName()
+	if arg.Arg.Default.IsSome() {
+		label += " = " + arg.Arg.Default.Get()
+	}
+
+	return label
 }
 
 func countWrittenArguments(startArgumentsPosition symbols.Position, s sourcecode.SourceCode) option.Option[uint32] {

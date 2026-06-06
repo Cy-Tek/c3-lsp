@@ -394,9 +394,6 @@ func (l *Search) strictFindSymbolDeclarationInModule(searchParams search_params.
 	for docId, modulesByDoc := range projState.GetAllUnitModules() {
 		for _, scope := range modulesByDoc.GetLoadableModules(moduleToSearch) {
 			searchResult.TrackTraversedModule(scope.GetModuleString())
-			if !searchParams.TrackTraversedModule(scope.GetModuleString()) {
-				continue
-			}
 			l.debug(fmt.Sprintf("strictFindSymbolDeclarationInModule: search symbols in module \"%s\" file \"%s\"", scope.GetModuleString(), docId), debugger)
 
 			identifier, _ := findDeepFirst(
@@ -473,20 +470,19 @@ func (s *Search) implicitImportedParsedModules(
 	state *l.ProjectState,
 	acceptedModulePaths []symbols.ModulePath,
 	excludeDocId option.Option[string],
+	preferredDoc string,
 
 ) []*symbols.Module {
 	var collectionModules []*symbols.Module
-	for docId, parsedModules := range state.GetAllUnitModules() {
-		if excludeDocId.IsSome() && excludeDocId.Get() == docId {
+	for _, scope := range state.GetCanonicalModules(preferredDoc) {
+		if excludeDocId.IsSome() && excludeDocId.Get() == scope.GetDocumentURI() {
 			continue
 		}
 
-		for _, scope := range parsedModules.Modules() {
-			for _, acceptedModule := range acceptedModulePaths {
-				if scope.GetModule().IsImplicitlyImported(acceptedModule) {
-					collectionModules = append(collectionModules, scope)
-					break
-				}
+		for _, acceptedModule := range acceptedModulePaths {
+			if scope.GetModule().IsImplicitlyImported(acceptedModule) {
+				collectionModules = append(collectionModules, scope)
+				break
 			}
 		}
 	}

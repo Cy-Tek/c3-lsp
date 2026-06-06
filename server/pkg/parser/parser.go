@@ -258,6 +258,16 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 	return parsedModules, pendingToResolve
 }
 
+// FindVariableDeclarations extracts function-local symbols that behave like
+// variables for scope lookup and completion.
+//
+// Ordinary local declarations and local const declarations share the same
+// function scope in C3, so both are returned as Variable symbols. Const
+// declarations keep CompletionItemKindConstant through nodeToConstant while
+// ordinary locals keep CompletionItemKindVariable through
+// variableDeclarationNodeToVariable. The caller appends parameters and foreach
+// binders around this result, so this helper only scans declaration statements
+// that appear in the function or macro body node it receives.
 func (p *Parser) FindVariableDeclarations(node *sitter.Node, moduleName string, currentModule *idx.Module, docId *string, sourceCode []byte) []*idx.Variable {
 	qc := cst.RunQuery(queries.LocalVarDeclQuery, node)
 
@@ -272,14 +282,11 @@ func (p *Parser) FindVariableDeclarations(node *sitter.Node, moduleName string, 
 		// Apply predicates filtering
 		m = qc.FilterPredicates(m, sourceCode)
 		for _, c := range m.Captures {
-			if c.Node.Type() != "declaration" {
-				continue
-			}
 			content := c.Node.Content(sourceCode)
 
 			if _, exists := found[content]; !exists {
 				found[content] = true
-				funcVariables := p.variableDeclarationNodeToVariable(c.Node, currentModule, docId, sourceCode)
+				funcVariables := p.localDeclarationNodeToVariables(c.Node, currentModule, docId, sourceCode)
 
 				variables = append(variables, funcVariables...)
 			}
@@ -289,4 +296,24 @@ func (p *Parser) FindVariableDeclarations(node *sitter.Node, moduleName string, 
 	variables = append(variables, p.findForeachVariables(node, currentModule, docId, sourceCode)...)
 
 	return variables
+}
+
+// localDeclarationNodeToVariables converts the local declaration node captured
+// by LocalVarDeclQuery into one or more scoped Variable symbols.
+//
+// A C3 declaration can introduce multiple ordinary locals (`int a, b;`), while
+// a const declaration introduces one immutable local. Returning a slice keeps
+// FindVariableDeclarations agnostic to the concrete declaration form and lets
+// future local declaration kinds reuse the same query path without changing the
+// completion scope code.
+func (p *Parser) localDeclarationNodeToVariables(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) []*idx.Variable {
+	switch node.Type() {
+	case "declaration":
+		return p.variableDeclarationNodeToVariable(node, currentModule, docId, sourceCode)
+	case "const_declaration":
+		constant := p.nodeToConstant(node, currentModule, docId, sourceCode)
+		return []*idx.Variable{&constant}
+	default:
+		return nil
+	}
 }

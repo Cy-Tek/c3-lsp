@@ -589,7 +589,7 @@ func (s *Search) BuildCompletionList(
 		return initializerItems
 	}
 
-	if ctx.CompletionTrigger == "." && symbolInPosition.IsSeparator() {
+	if ctx.CompletionTrigger == "." && symbolInPosition.IsSeparator() && symbolInPosition.Text() == "." {
 		if lexicalItems := s.buildLexicalBareDotCompletionItems(doc, ctx.Position, state, symbolInPosition); len(lexicalItems) > 0 {
 			return lexicalItems
 		}
@@ -614,12 +614,12 @@ func (s *Search) BuildCompletionList(
 	}
 	s.logger.Debug(fmt.Sprintf("building completion list: \"%s\"", symbolInPosition.Text())) //TODO warp %s en "
 
-	// Check if module path is being written/exists. A dot trigger with a
-	// synthesized access path is member completion; avoid reclassifying it by
-	// scanning raw text that may not contain the trigger character yet.
+	// Check if module path is being written/exists. A bare dot with an access
+	// path is member completion, even when the client did not include trigger
+	// metadata; avoid reclassifying it by scanning raw text around the cursor.
 	isCompletingModulePath := false
 	possibleModulePath := ""
-	if !(ctx.CompletionTrigger == "." && symbolInPosition.HasAccessPath()) {
+	if !(symbolInPosition.Text() == "." && symbolInPosition.HasAccessPath()) {
 		isCompletingModulePath, possibleModulePath = isCompletingAModulePath(doc, ctx.Position)
 	}
 
@@ -653,10 +653,40 @@ func (s *Search) BuildCompletionList(
 		fromDistinct := NotFromDistinct
 		initialItems := []protocol.CompletionItem{}
 		prevIndexableOption := option.None[symbols.Indexable]()
+		bareDotCompletion := symbolInPosition.IsSeparator() && symbolInPosition.Text() == "."
 
-		if ctx.CompletionTrigger == "." && symbolInPosition.IsSeparator() {
+		if bareDotCompletion && (ctx.CompletionTrigger == "." || symbolInPosition.PrevAccessPath().Text() == "self") {
 			if lexicalReceiver := s.lexicalReceiverIndexableForBareAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
+			}
+		}
+
+		if prevIndexableOption.IsNone() && bareDotCompletion {
+			// A bare dot often leaves the current expression syntactically broken,
+			// which can make parser-backed lookup lose the local receiver and then
+			// spend a long time proving that miss across imported modules. Try the
+			// cheap placeholder parse first; it usually restores the receiver scope.
+			placeholderDoc, placeholderSymbol, speculativeState := s.retryWithPlaceholder(doc, ctx.Position, state)
+			if placeholderDoc != nil && speculativeState != nil {
+				placeholderMethodLookup := newMethodCompletionLookupContext(s, speculativeState, doc.URI, ctx.Position)
+
+				searchParams = sp.BuildSearchBySymbolUnderCursor(
+					placeholderDoc,
+					*speculativeState.GetUnitModulesByDoc(doc.URI),
+					placeholderSymbol.PrevAccessPath().TextRange().End.RewindCharacter(),
+				)
+				membersReadable, fromDistinct, initialItems, prevIndexableOption = s.findParentTypeWithCompletions(
+					false,
+					placeholderSymbol,
+					searchParams,
+					speculativeState,
+					ctx.Position,
+					placeholderMethodLookup,
+					FindDebugger{depth: 0, enabled: true},
+				)
+				items = append(items, initialItems...)
+				initialItems = []protocol.CompletionItem{}
+				methodLookup = placeholderMethodLookup
 			}
 		}
 
@@ -683,37 +713,6 @@ func (s *Search) BuildCompletionList(
 		}
 
 		items = append(items, initialItems...)
-
-		if prevIndexableOption.IsNone() && symbolInPosition.IsSeparator() {
-			// The search found nothing and we're on a bare dot (e.g. "foo." with no
-			// character after the dot). This typically happens because tree-sitter
-			// cannot parse "foo.;" as a valid expression and produces an ERROR node,
-			// which causes local variable declarations to be lost from the function body.
-			//
-			// Work around this by inserting a placeholder identifier at the cursor
-			// position in an isolated speculative state and retrying the search.
-			placeholderDoc, placeholderSymbol, speculativeState := s.retryWithPlaceholder(doc, ctx.Position, state)
-			if placeholderDoc != nil && speculativeState != nil {
-				placeholderMethodLookup := newMethodCompletionLookupContext(s, speculativeState, doc.URI, ctx.Position)
-
-				searchParams = sp.BuildSearchBySymbolUnderCursor(
-					placeholderDoc,
-					*speculativeState.GetUnitModulesByDoc(doc.URI),
-					placeholderSymbol.PrevAccessPath().TextRange().End.RewindCharacter(),
-				)
-				membersReadable, fromDistinct, initialItems, prevIndexableOption = s.findParentTypeWithCompletions(
-					false,
-					placeholderSymbol,
-					searchParams,
-					speculativeState,
-					ctx.Position,
-					placeholderMethodLookup,
-					FindDebugger{depth: 0, enabled: true},
-				)
-				items = append(items, initialItems...)
-				methodLookup = placeholderMethodLookup
-			}
-		}
 
 		if prevIndexableOption.IsNone() {
 			return items

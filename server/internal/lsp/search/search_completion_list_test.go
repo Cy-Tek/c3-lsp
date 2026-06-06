@@ -78,6 +78,44 @@ fn void process_input()
 	assert.Equal(t, "event::Event", result.Get())
 }
 
+func TestLexicalReceiverTypeForBareAccess_finds_method_self_receiver(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+
+struct ColorBuffer {
+	int width;
+}
+
+fn void ColorBuffer.draw_grid(&self, int size = 10)
+{
+	self.|||
+}`)
+	doc := document.NewDocument("app.c3", source)
+
+	result := lexicalReceiverTypeForBareAccess(&doc, position, "self")
+
+	require.True(t, result.IsSome())
+	assert.Equal(t, "ColorBuffer", result.Get())
+}
+
+func TestLexicalReceiverTypeForBareAccess_finds_function_parameter_receiver(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+
+struct Texture {
+	int width;
+}
+
+fn void render(Texture* texture, int pitch)
+{
+	texture.|||
+}`)
+	doc := document.NewDocument("app.c3", source)
+
+	result := lexicalReceiverTypeForBareAccess(&doc, position, "texture")
+
+	require.True(t, result.IsSome())
+	assert.Equal(t, "Texture", result.Get())
+}
+
 func TestBuildCompletionList_bare_dot_after_if_uses_lexical_receiver_fallback(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -186,6 +224,38 @@ fn void? render()
 
 	assert.Contains(t, labels, "Renderer.destroy")
 	assert.Contains(t, labels, "Renderer.set_draw_color")
+}
+
+func TestBuildCompletionList_bare_dot_method_self_suggests_members_and_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module app;
+
+struct ColorBuffer {
+	int width;
+}
+
+fn void ColorBuffer.set_pixel(&self, int x, int y, uint color) {}
+
+fn void ColorBuffer.draw_grid(&self, int size = 10)
+{
+	self.|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	)
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "width")
+	assert.Contains(t, labels, "ColorBuffer.draw_grid")
+	assert.Contains(t, labels, "ColorBuffer.set_pixel")
 }
 
 func TestContainingFunctionRange_falls_back_to_text_for_bare_dot_after_control_flow_parse_collapse(t *testing.T) {
@@ -1007,6 +1077,23 @@ fn void setup()
 				assert.Equal(t, tt.expected, filteredCompletionList)
 			})
 		}
+	})
+
+	t.Run("Should suggest constant names defined inside current function", func(t *testing.T) {
+		source := `module app;
+
+fn void main()
+{
+	const int MAX_FAILURES = 10;
+	MAX_|||
+}`
+
+		completionList := filterOutKeywordSuggestions(CompleteAtCursor(source))
+
+		expectedKind := protocol.CompletionItemKindConstant
+		assert.Equal(t, []protocol.CompletionItem{
+			{Label: "MAX_FAILURES", Kind: &expectedKind, Detail: cast.ToPtr("int")},
+		}, completionList)
 	})
 
 	t.Run("Should suggest function names", func(t *testing.T) {
@@ -3374,6 +3461,59 @@ func TestBuildCompletionList_deduplicates_imported_parent_module_completion(t *t
 	assert.Contains(t, labels, "sdl3::window_flags", "expected child module completion, got: %v", completionList)
 }
 
+func TestBuildCompletionList_selfImportedCurrentModuleSurfaceDeduplicatesSymbols(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("raw_stub.c3", `module sdl3::display::raw;
+
+alias DisplayID = uint;
+typedef DisplayModeData = void;
+
+struct DisplayMode
+{
+	DisplayID id;
+}`)
+
+	cursorlessBody, position := parseBodyWithCursor(`module sdl3::display::raw;
+
+import pixel_format;
+import sdl3::display::raw @public;
+
+alias DisplayID = uint;
+typedef DisplayModeData = void;
+
+struct DisplayMode
+{
+	DisplayID id;
+	PixelFormat format;
+	int w;
+	int h;
+	float pixel_density;
+	float refresh_rate;
+	int refresh_rate_numerator;
+	int refresh_rate_denominator;
+
+	DisplayModeData* internal @private;
+}
+
+fn Dis|||`)
+	state.registerDoc("raw.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "raw.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Equal(t, []protocol.CompletionItemKind{protocol.CompletionItemKindTypeParameter}, labels["DisplayID"], "expected one DisplayID completion, got: %v", completionList)
+	assert.Equal(t, []protocol.CompletionItemKind{protocol.CompletionItemKindStruct}, labels["DisplayMode"], "expected one DisplayMode completion, got: %v", completionList)
+	assert.Equal(t, []protocol.CompletionItemKind{protocol.CompletionItemKindTypeParameter}, labels["DisplayModeData"], "expected one DisplayModeData completion, got: %v", completionList)
+}
+
 func TestBuildCompletionList_module_path_prefix_filters_exact_members(t *testing.T) {
 	completionList, labels := buildSDLModulePathCompletionFixture(t, `module app;
 	import sdl3;
@@ -3788,6 +3928,80 @@ func TestBuildCompletionList_same_module_private_visible(t *testing.T) {
 	assert.True(t, foundPrivate, "Expected @private 'helper' to appear in completion list within same module")
 }
 
+func TestBuildCompletionList_explicitModulePathHidesForeignPrivateChildModules(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"sdl3.c3",
+		`module sdl3;
+
+		fn void init() {};`,
+	)
+	state.registerDoc(
+		"display.c3",
+		`module sdl3::display;
+
+		struct Display {};`,
+	)
+	state.registerDoc(
+		"display_raw.c3",
+		`module sdl3::display::raw @private;
+
+		struct DisplayMode {};`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module gfx;
+	import sdl3;
+
+	fn void main() {
+		sdl3::|||
+	}`)
+	state.registerDoc("main.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "main.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "sdl3::display", "expected public display module, got: %v", completionList)
+	assert.NotContains(t, labels, "sdl3::display::raw", "foreign private child modules should not be suggested")
+}
+
+func TestBuildCompletionList_explicitModulePathShowsPrivateChildModulesFromParent(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"display_raw.c3",
+		`module sdl3::display::raw @private;
+
+		struct DisplayMode {};`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module sdl3::display;
+
+	fn void main() {
+		sdl3::display::|||
+	}`)
+	state.registerDoc("display.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "display.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "sdl3::display::raw", "parent modules should see private child modules, got: %v", completionList)
+}
+
 func TestBuildCompletionList_module_path_should_not_show_enum_values(t *testing.T) {
 	state := NewTestState()
 	state.registerDoc("exe.c3",
@@ -4041,6 +4255,33 @@ fn void create_window(String title, int width, int height, WindowFlags flags)
 
 	assertCompletionLabels(t, completionList, "borderless", "fullscreen", "resizable")
 	assertCompletionKind(t, completionList, "borderless", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_struct_member_call_argument_suggests_members(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct ColorBuffer {}
+
+struct Rect
+{
+	int x;
+	int y;
+	int width;
+	int height;
+}
+
+fn void ColorBuffer.draw_rect(&self, Rect rect, uint color)
+{
+}
+
+fn void render()
+{
+	ColorBuffer color_buffer;
+	color_buffer.draw_rect({ .||| }, 0xFFFF0000);
+}`))
+
+	assertCompletionLabels(t, completionList, "height", "width", "x", "y")
+	assertCompletionKind(t, completionList, "height", protocol.CompletionItemKindField)
 }
 
 func TestBuildCompletionList_struct_bare_dot_cross_module(t *testing.T) {

@@ -58,6 +58,28 @@ func appendModuleCandidate(candidates []symbols.ModulePath, seen map[string]bool
 	return append(candidates, modulePath)
 }
 
+// moduleVisibleFromCompletionScope reports whether module itself may be offered
+// or searched from currentModule.
+//
+// Symbol-level privacy filtering happens later for declarations inside a
+// module. Module declarations need the same treatment before they become
+// completion items. Private modules remain visible inside their own module
+// family so parent modules can discover private child modules and child modules
+// can still address private ancestors.
+func moduleVisibleFromCompletionScope(module *symbols.Module, currentModule *symbols.Module) bool {
+	if !module.IsPrivate() {
+		return true
+	}
+	if currentModule == nil {
+		return false
+	}
+
+	modulePath := module.GetModule()
+	currentModulePath := currentModule.GetModule()
+
+	return modulePath.IsSubModuleOf(currentModulePath) || currentModulePath.IsSubModuleOf(modulePath)
+}
+
 // findModulesInCompletionScope returns the modules that are visible for a
 // completion request using the same module-path, import, implicit-import,
 // private-visibility, and module-only rules as findSymbolsInScope.
@@ -117,29 +139,25 @@ func (s *Search) findModulesInCompletionScope(params FindSymbolsParams, state *p
 		}
 
 		modulesToLookByName := make(map[string]*symbols.Module)
-		for _, parsedModules := range state.GetAllUnitModules() {
-			for _, module := range parsedModules.Modules() {
-				if acceptedModules[module.GetModuleString()] {
-					modulesToLookByName[module.GetModuleString()] = module
-					continue
-				}
+		for _, module := range state.GetCanonicalModules(params.docId) {
+			if acceptedModules[module.GetModuleString()] {
+				modulesToLookByName[module.GetModuleString()] = module
+				continue
+			}
 
-				for _, modulePath := range currentContextModules {
-					if module.GetModuleString() != modulePath.GetName() && module.GetModule().IsSubModuleOf(modulePath) {
-						if _, exactMatch := modulesToLookByName[module.GetModuleString()]; !exactMatch {
-							modulesToLook = append(modulesToLook, module)
-						}
-						moduleOnly[module.GetModuleString()] = true
-						break
+			for _, modulePath := range currentContextModules {
+				if module.GetModuleString() != modulePath.GetName() && module.GetModule().IsSubModuleOf(modulePath) {
+					if _, exactMatch := modulesToLookByName[module.GetModuleString()]; !exactMatch {
+						modulesToLook = append(modulesToLook, module)
 					}
+					moduleOnly[module.GetModuleString()] = true
+					break
 				}
 			}
 		}
-		for _, parsedModules := range state.GetAllUnitModules() {
-			for _, module := range parsedModules.Modules() {
-				if modulesToLookByName[module.GetModuleString()] != nil {
-					modulesToLook = append(modulesToLook, module)
-				}
+		for _, module := range state.GetCanonicalModules(params.docId) {
+			if modulesToLookByName[module.GetModuleString()] != nil {
+				modulesToLook = append(modulesToLook, module)
 			}
 		}
 	} else {
@@ -147,11 +165,15 @@ func (s *Search) findModulesInCompletionScope(params FindSymbolsParams, state *p
 			state,
 			currentContextModules,
 			option.None[string](),
+			params.docId,
 		)
 	}
 
 	scopedModules := make([]scopedCompletionModule, 0, len(modulesToLook))
 	for _, module := range modulesToLook {
+		if !moduleVisibleFromCompletionScope(module, currentModule) {
+			continue
+		}
 		scopedModules = append(scopedModules, scopedCompletionModule{
 			module:          module,
 			isForeignModule: currentModule == nil || module.GetModuleString() != currentModule.GetModuleString(),
@@ -262,7 +284,7 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			// symbols from same-module files are visible, but local variables are
 			// scoped by file ranges; using only line/column against another document
 			// can leak unrelated locals such as another method's `self`.
-			if params.scopedToModulePath.IsNone() && !isForeignModule && isCurrentDocumentModule && params.position.IsSome() && function.GetDocumentRange().HasPosition(params.position.Get()) {
+			if params.scopedToModulePath.IsNone() && !isForeignModule && isCurrentDocumentModule && params.position.IsSome() && function.GetDocumentURI() == params.docId && function.GetDocumentRange().HasPosition(params.position.Get()) {
 				for _, variable := range function.Variables {
 					s.logger.Debug(fmt.Sprintf("Checking %s variable:", variable.GetName()))
 					declarationPosition := variable.GetIdRange().End

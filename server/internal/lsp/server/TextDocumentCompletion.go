@@ -10,6 +10,8 @@ import (
 // Support "Completion"
 // Returns: []CompletionItem | CompletionList | nil
 func (h *Server) TextDocumentCompletion(context *glsp.Context, params *protocol.CompletionParams) (any, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
 
 	cursorContext := ctx.BuildFromDocumentPosition(
 		params.Position,

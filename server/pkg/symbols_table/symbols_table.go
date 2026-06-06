@@ -23,6 +23,24 @@ type SymbolsTable struct {
 	// solved and unsolved entries reflect the current document generation rather
 	// than all historical edits.
 	pendingToResolve PendingToResolve
+
+	// moduleGraph stores the canonical logical module graph assembled from the
+	// latest per-document fragments. The document table remains the invalidation
+	// source, while semantic readers can use the graph to avoid duplicated module
+	// fragments.
+	moduleGraph *ModuleGraph
+}
+
+// typeResolutionLookup is a per-resolver-pass read model over the canonical
+// module graph.
+//
+// Module surfaces are synthetic and moderately expensive to build because they
+// merge every fragment in a logical module. Pending type resolution may check
+// many unresolved types in one pass, so this cache keeps the graph as the
+// semantic source of truth without rebuilding every surface for every lookup.
+type typeResolutionLookup struct {
+	modules []*symbols.Module
+	types   map[string]string
 }
 
 func NewSymbolsTable() SymbolsTable {
@@ -30,6 +48,7 @@ func NewSymbolsTable() SymbolsTable {
 		parsedModulesByDocument: make(map[protocol.DocumentUri]UnitModules),
 		pendingByDocument:       make(map[protocol.DocumentUri]PendingToResolve),
 		pendingToResolve:        NewPendingToResolve(),
+		moduleGraph:             NewModuleGraph(),
 	}
 }
 
@@ -37,6 +56,7 @@ func (st *SymbolsTable) Register(unitModules UnitModules, pendingToResolve Pendi
 	docId := protocol.DocumentUri(unitModules.DocId())
 	st.parsedModulesByDocument[docId] = unitModules
 	st.pendingByDocument[docId] = pendingToResolve
+	st.moduleGraph.ReplaceDocument(string(docId), unitModules)
 	st.rebuildPendingToResolve()
 	st.resolveTypes()
 }
@@ -45,6 +65,7 @@ func (st *SymbolsTable) DeleteDocument(docId string) {
 	documentUri := protocol.DocumentUri(docId)
 	delete(st.parsedModulesByDocument, documentUri)
 	delete(st.pendingByDocument, documentUri)
+	st.moduleGraph.DeleteDocument(docId)
 	st.rebuildPendingToResolve()
 }
 func (st *SymbolsTable) RenameDocument(oldDocId string, newDocId string) {
@@ -61,6 +82,7 @@ func (st *SymbolsTable) RenameDocument(oldDocId string, newDocId string) {
 		delete(st.pendingByDocument, oldDocumentUri)
 		st.rebuildPendingToResolve()
 	}
+	st.moduleGraph.RenameDocument(oldDocId, newDocId)
 }
 
 func (st *SymbolsTable) GetByDoc(docId string) *UnitModules {
@@ -70,6 +92,11 @@ func (st *SymbolsTable) GetByDoc(docId string) *UnitModules {
 
 func (st SymbolsTable) All() map[protocol.DocumentUri]UnitModules {
 	return st.parsedModulesByDocument
+}
+
+// ModuleGraph returns the canonical logical module graph.
+func (st SymbolsTable) ModuleGraph() *ModuleGraph {
+	return st.moduleGraph
 }
 
 // CloneForSpeculation returns a shallow copy of the parsed module map with a
@@ -86,6 +113,7 @@ func (st SymbolsTable) CloneForSpeculation() SymbolsTable {
 		parsedModulesByDocument: parsedModulesByDocument,
 		pendingByDocument:       make(map[protocol.DocumentUri]PendingToResolve),
 		pendingToResolve:        NewPendingToResolve(),
+		moduleGraph:             st.moduleGraph.Clone(),
 	}
 }
 
@@ -103,6 +131,7 @@ func (st *SymbolsTable) rebuildPendingToResolve() {
 
 // Processes pending Types to resolve, searching
 func (st *SymbolsTable) resolveTypes() {
+	lookup := newTypeResolutionLookup(st.moduleGraph.Modules())
 
 	// Review all pending types, and see if we can resolve them
 	for moduleName, typesContext := range st.pendingToResolve.typesByModule {
@@ -112,39 +141,32 @@ func (st *SymbolsTable) resolveTypes() {
 				continue
 			}
 
-			st.tryToSolveType(&typesContext[x], moduleName)
+			st.tryToSolveType(&typesContext[x], moduleName, lookup)
 		}
 	}
 
 	// Resolve inline sub struct
-	st.expendStructSubtypes()
+	st.expendStructSubtypes(lookup.modules)
 }
 
-func (st *SymbolsTable) tryToSolveType(typeContext *PendingTypeContext, moduleName string) {
+func (st *SymbolsTable) tryToSolveType(typeContext *PendingTypeContext, moduleName string, lookup typeResolutionLookup) {
 	if len(typeContext.contextModule.Imports) > 0 {
 		// Check inside imported modules
 		for _, imported := range typeContext.contextModule.Imports {
 			mpath := symbols.NewModulePathFromString(imported)
 
-			// Loop through project modules searching for `imported`
-			for _, parsedModules := range st.parsedModulesByDocument {
-
-				if !parsedModules.HasExplicitlyImportedModules(mpath) {
-					continue
-				}
-
-				moduleOption := st.findTypeInModules(typeContext.vType)
+			if lookup.hasExplicitlyImportedModule(mpath) {
+				moduleOption := lookup.findType(typeContext.vType)
 				if moduleOption.IsSome() {
 					// Found in same file! Fix it
 					typeContext.vType.SetModule(moduleOption.Get())
 					typeContext.Solve()
 				}
-
 			}
 		}
 		// Not found! Keep it registered as pending
 	} else {
-		moduleOption := st.findTypeInModules(typeContext.vType)
+		moduleOption := lookup.findType(typeContext.vType)
 		if moduleOption.IsSome() {
 			// Found in same file! Fix it
 			typeContext.vType.SetModule(moduleOption.Get())
@@ -153,30 +175,57 @@ func (st *SymbolsTable) tryToSolveType(typeContext *PendingTypeContext, moduleNa
 	}
 }
 
-func (st *SymbolsTable) findTypeInModules(vType *symbols.Type) option.Option[string] {
-	vTypeName := vType.GetName()
-	for _, parsedModules := range st.parsedModulesByDocument {
-		// Use ModuleIds() to cheaply copy the slice of module names
-		// Using Modules() appears to lead to expensive clones
-		for _, moduleName := range parsedModules.ModuleIds() {
-			module := parsedModules.Get(moduleName)
+// newTypeResolutionLookup creates an indexed view of canonical modules for one
+// pending-resolution pass.
+//
+// The first module encountered for a child name wins, matching the previous
+// deterministic module-order scan while avoiding repeated surface construction
+// and repeated child-name scans.
+func newTypeResolutionLookup(modules []*symbols.Module) typeResolutionLookup {
+	lookup := typeResolutionLookup{
+		modules: modules,
+		types:   make(map[string]string),
+	}
 
-			// Use ChildrenNames() since we are only comparing names
-			// Avoid expensive cloning of children
-			for _, childName := range module.ChildrenNames() {
-				if childName == vTypeName {
-					// Found!
-					return option.Some(module.GetName())
-				}
+	for _, module := range modules {
+		for _, childName := range module.ChildrenNames() {
+			if _, exists := lookup.types[childName]; !exists {
+				lookup.types[childName] = module.GetName()
 			}
 		}
 	}
 
-	return option.None[string]()
+	return lookup
+}
+
+func (lookup typeResolutionLookup) findType(vType *symbols.Type) option.Option[string] {
+	vTypeName := vType.GetName()
+	moduleName, found := lookup.types[vTypeName]
+	if !found {
+		return option.None[string]()
+	}
+
+	return option.Some(moduleName)
+}
+
+// hasExplicitlyImportedModule reports whether the canonical graph contains a
+// module that satisfies an explicit import path.
+//
+// Pending type resolution uses this before resolving an imported type name so
+// the import check is based on logical modules rather than per-document module
+// fragments.
+func (lookup typeResolutionLookup) hasExplicitlyImportedModule(modulePath symbols.ModulePath) bool {
+	for _, module := range lookup.modules {
+		if modulePath.IsSubModuleOf(module.GetModule()) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // Resolves inline sub structs
-func (st *SymbolsTable) expendStructSubtypes() {
+func (st *SymbolsTable) expendStructSubtypes(modules []*symbols.Module) {
 
 	if len(st.pendingToResolve.subtyptingToResolve) == 0 {
 		return
@@ -185,14 +234,11 @@ func (st *SymbolsTable) expendStructSubtypes() {
 	for _, struktWithSubtyping := range st.pendingToResolve.subtyptingToResolve {
 		for _, inlinedMemberName := range struktWithSubtyping.members {
 
-			// Go through all parsed modules searching structs with members to inline
-			for _, parsedModules := range st.parsedModulesByDocument {
-				for _, module := range parsedModules.Modules() {
-					// Search
-					for _, strukt := range module.Structs {
-						if strukt.GetName() == inlinedMemberName.GetName() {
-							struktWithSubtyping.strukt.InheritMembersFrom(inlinedMemberName.GetName(), strukt)
-						}
+			// Go through all canonical modules searching structs with members to inline
+			for _, module := range modules {
+				for _, strukt := range module.Structs {
+					if strukt.GetName() == inlinedMemberName.GetName() {
+						struktWithSubtyping.strukt.InheritMembersFrom(inlinedMemberName.GetName(), strukt)
 					}
 				}
 			}

@@ -15,6 +15,9 @@ import (
 
 // TextDocumentDocumentHighlight handles document-local symbol highlighting.
 func (h *Server) TextDocumentDocumentHighlight(context *glsp.Context, params *protocol.DocumentHighlightParams) ([]protocol.DocumentHighlight, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	docID := utils.NormalizePath(params.TextDocument.URI)
 	references := h.search.FindReferencesInWorkspace(
 		docID,
@@ -38,6 +41,9 @@ func (h *Server) TextDocumentDocumentHighlight(context *glsp.Context, params *pr
 
 // TextDocumentPrepareRename validates that the cursor target can be renamed.
 func (h *Server) TextDocumentPrepareRename(context *glsp.Context, params *protocol.PrepareRenameParams) (any, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	docID := utils.NormalizePath(params.TextDocument.URI)
 	position := symbols.NewPositionFromLSPPosition(params.Position)
 	symbolOption := h.search.FindSymbolDeclarationInWorkspace(docID, position, h.state)
@@ -61,6 +67,9 @@ func (h *Server) TextDocumentRename(context *glsp.Context, params *protocol.Rena
 	if err := validateC3RenameIdentifier(params.NewName); err != nil {
 		return nil, err
 	}
+
+	unlockState := h.state.LockRead()
+	defer unlockState()
 
 	docID := utils.NormalizePath(params.TextDocument.URI)
 	position := symbols.NewPositionFromLSPPosition(params.Position)

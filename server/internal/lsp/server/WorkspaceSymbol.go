@@ -18,6 +18,9 @@ import (
 // table instead of the existing FQN trie because the trie currently omits some
 // declarations that are useful in symbol pickers.
 func (h *Server) WorkspaceSymbol(context *glsp.Context, params *protocol.WorkspaceSymbolParams) ([]protocol.SymbolInformation, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	return workspaceSymbolsForQuery(h.state, params.Query, h.options.C3.StdlibPath), nil
 }
 

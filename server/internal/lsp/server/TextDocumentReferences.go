@@ -10,6 +10,9 @@ import (
 
 // TextDocumentReferences handles LSP find-references requests.
 func (h *Server) TextDocumentReferences(context *glsp.Context, params *protocol.ReferenceParams) ([]protocol.Location, error) {
+	unlockState := h.state.LockRead()
+	defer unlockState()
+
 	references := h.search.FindReferencesInWorkspace(
 		utils.NormalizePath(params.TextDocument.URI),
 		symbols.NewPositionFromLSPPosition(params.Position),

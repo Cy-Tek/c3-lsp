@@ -35,6 +35,7 @@ type ProjectState struct {
 	logger       commonlog.Logger
 	debugEnabled bool
 
+	stateMu         sync.RWMutex
 	documentLocksMu sync.Mutex
 	documentLocks   map[string]*sync.Mutex
 }
@@ -61,6 +62,9 @@ func (s ProjectState) GetProjectRootURI() string {
 	return s.documents.RootURI
 }
 func (s *ProjectState) SetProjectRootURI(rootURI string) {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
 	s.documents.RootURI = rootURI
 }
 
@@ -76,6 +80,31 @@ func (s *ProjectState) GetUnitModulesByDoc(docId string) *symbols_table.UnitModu
 
 func (s *ProjectState) GetAllUnitModules() map[protocol.DocumentUri]symbols_table.UnitModules {
 	return s.symbolsTable.All()
+}
+
+// GetCanonicalModules returns one merged module surface for each logical module
+// in the project.
+//
+// preferredDoc is forwarded to the ModuleGraph so duplicate declarations within
+// a logical module prefer the active document when a caller has one. Completion
+// uses this to keep current-file declarations and function-local scopes dominant
+// while still reading a module-wide canonical surface.
+func (s *ProjectState) GetCanonicalModules(preferredDoc string) []*symbols.Module {
+	return s.symbolsTable.ModuleGraph().ModulesForDocument(preferredDoc)
+}
+
+// GetCanonicalModule returns the merged surface for a single logical module.
+//
+// The returned module is a synthetic read model assembled from all fragments
+// that declare moduleName. It should be used for semantic lookup; callers that
+// need document invalidation details should continue using GetUnitModulesByDoc.
+func (s *ProjectState) GetCanonicalModule(moduleName string, preferredDoc string) *symbols.Module {
+	node := s.symbolsTable.ModuleGraph().Get(moduleName)
+	if node == nil {
+		return nil
+	}
+
+	return node.SurfaceForDocument(preferredDoc)
 }
 
 func (s *ProjectState) SearchByFQN(query string) []symbols.Indexable {
@@ -111,22 +140,57 @@ func (s *ProjectState) GetDocumentDiagnostics() map[string][]protocol.Diagnostic
 
 func (s *ProjectState) SetLanguageVersion(languageVersion string, c3cLibPath string) {
 	stdlibModules := LoadStdLib(s.logger, languageVersion, c3cLibPath)
-	s.indexParsedSymbols(stdlibModules, stdlibModules.DocId())
+
+	unlockState := s.LockWrite()
+	defer unlockState()
 
 	s.symbolsTable.Register(stdlibModules, symbols_table.PendingToResolve{})
+	s.rebuildSymbolIndexesFromGraph()
 }
 
 func (s *ProjectState) SetDocumentDiagnostics(docId string, diagnostics []protocol.Diagnostic) {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
 	s.diagnostics[docId] = diagnostics
 }
 
 func (s *ProjectState) ClearDocumentDiagnostics() {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
 	for k := range s.diagnostics {
 		delete(s.diagnostics, k)
 	}
 }
 func (s *ProjectState) RemoveDocumentDiagnostics(docId string) {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
 	delete(s.diagnostics, docId)
+}
+
+// LockRead holds a stable read view of the project state until the returned
+// unlock function is called. LSP request handlers use this to keep document,
+// symbol, and usage-index reads on one coherent generation while document
+// change notifications wait to publish their next parsed snapshot.
+func (s *ProjectState) LockRead() func() {
+	s.stateMu.RLock()
+
+	return func() {
+		s.stateMu.RUnlock()
+	}
+}
+
+// LockWrite prevents semantic readers from observing partially published
+// document, symbol-table, and index updates. Public mutation methods acquire
+// this before changing the shared project snapshot.
+func (s *ProjectState) LockWrite() func() {
+	s.stateMu.Lock()
+
+	return func() {
+		s.stateMu.Unlock()
+	}
 }
 
 func (s *ProjectState) LockDocument(docId string) func() {
@@ -152,6 +216,13 @@ func (s *ProjectState) getDocumentLock(docId string) *sync.Mutex {
 }
 
 func (s *ProjectState) RefreshDocumentIdentifiers(doc *document.Document, parser *parser.Parser) {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
+	s.refreshDocumentIdentifiersLocked(doc, parser)
+}
+
+func (s *ProjectState) refreshDocumentIdentifiersLocked(doc *document.Document, parser *parser.Parser) {
 	parsedModules, pendingTypes := parser.ParseSymbols(doc)
 	declarationSurface := signatureForDeclarationSurface(parsedModules)
 	previousSurface, hadPreviousSurface := s.declarationSurfaces[doc.URI]
@@ -160,7 +231,7 @@ func (s *ProjectState) RefreshDocumentIdentifiers(doc *document.Document, parser
 	// Store elements in the state
 	s.documents.Set(doc)
 	s.symbolsTable.Register(parsedModules, pendingTypes)
-	s.indexParsedSymbols(parsedModules, doc.URI)
+	s.rebuildSymbolIndexesFromGraph()
 	if declarationSurfaceChanged {
 		s.usageIndex.MarkResolvedReferencesDirty()
 	}
@@ -199,23 +270,28 @@ func (s *ProjectState) BuildSpeculativeDocumentState(doc *document.Document, par
 		debugEnabled:        s.debugEnabled,
 	}
 	speculativeState.symbolsTable.Register(parsedModules, pendingTypes)
-	speculativeState.indexParsedSymbols(parsedModules, doc.URI)
+	speculativeState.rebuildSymbolIndexesFromGraph()
 
 	return speculativeState
 }
 
 func (s *ProjectState) DeleteDocument(docId string) {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
 	unlockDocument := s.LockDocument(docId)
 	defer unlockDocument()
 
 	s.symbolsTable.DeleteDocument(docId)
-	s.fqnIndex.ClearByTag(docId)
-	s.receiverMethodIndex.ClearByDocument(docId)
+	s.rebuildSymbolIndexesFromGraph()
 	s.usageIndex.DeleteDocument(docId)
 	delete(s.declarationSurfaces, docId)
 }
 
 func (s *ProjectState) RenameDocument(oldDocId string, newDocId string) {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
 	s.documents.Rename(oldDocId, newDocId)
 	s.fqnIndex.ClearByTag(oldDocId)
 	s.receiverMethodIndex.ClearByDocument(oldDocId)
@@ -226,11 +302,13 @@ func (s *ProjectState) RenameDocument(oldDocId string, newDocId string) {
 		delete(s.declarationSurfaces, oldDocId)
 	}
 
-	x := s.symbolsTable.GetByDoc(newDocId)
-	s.indexParsedSymbols(*x, newDocId)
+	s.rebuildSymbolIndexesFromGraph()
 }
 
 func (s *ProjectState) UpdateDocument(docURI protocol.DocumentUri, changes []interface{}, parser *parser.Parser) {
+	unlockState := s.LockWrite()
+	defer unlockState()
+
 	docId := utils.NormalizePath(docURI)
 	doc, ok := s.documents.Get(docId)
 	if !ok {
@@ -239,7 +317,7 @@ func (s *ProjectState) UpdateDocument(docURI protocol.DocumentUri, changes []int
 
 	doc.ApplyChanges(changes)
 
-	s.RefreshDocumentIdentifiers(doc, parser)
+	s.refreshDocumentIdentifiersLocked(doc, parser)
 }
 
 func (s *ProjectState) CloseDocument(uri protocol.DocumentUri) {
@@ -247,37 +325,61 @@ func (s *ProjectState) CloseDocument(uri protocol.DocumentUri) {
 	s.documents.Close(docId)
 }
 
-func (s *ProjectState) indexParsedSymbols(parsedModules symbols_table.UnitModules, docId string) {
-	s.fqnIndex.ClearByTag(docId)
-	s.receiverMethodIndex.ClearByDocument(docId)
+// rebuildSymbolIndexesFromGraph recreates fast lookup indexes from the canonical
+// module graph.
+//
+// The global-module-graph pilot chooses correctness over incremental update
+// performance. Rebuilding the FQN and receiver-method indexes after graph
+// changes ensures they see the same merged module surfaces as completion and
+// type resolution, and prevents stale per-document fragments from surviving a
+// refresh, delete, rename, or speculative overlay.
+func (s *ProjectState) rebuildSymbolIndexesFromGraph() {
+	s.fqnIndex = trie.NewTrie()
+	s.receiverMethodIndex = newReceiverMethodIndex()
 
-	// Register in the index, the root elements
-	for _, module := range parsedModules.Modules() {
-		for _, fun := range module.ChildrenFunctions {
-			s.fqnIndex.Insert(fun)
-			s.receiverMethodIndex.Insert(fun, docId)
-		}
-		for _, variable := range module.Variables {
-			s.fqnIndex.Insert(variable)
-		}
-		for _, enum := range module.Enums {
-			s.fqnIndex.Insert(enum)
-		}
-		for _, fault := range module.Faults {
-			s.fqnIndex.Insert(fault)
-		}
-		for _, strukt := range module.Structs {
-			s.fqnIndex.Insert(strukt)
-		}
-		for _, bitstruct := range module.Bitstructs {
-			s.fqnIndex.Insert(bitstruct)
-		}
-		for _, def := range module.Defs {
-			s.fqnIndex.Insert(def)
-		}
-		for _, distinct := range module.Distincts {
-			s.fqnIndex.Insert(distinct)
-		}
+	for _, module := range s.symbolsTable.ModuleGraph().Modules() {
+		s.indexModuleSymbols(module)
+	}
+}
+
+// indexModuleSymbols inserts every root-level symbol from module into the fast
+// lookup indexes.
+//
+// module is expected to be a canonical graph surface. Receiver methods are
+// tagged by their declaring document rather than the synthetic surface document
+// so a later document refresh can be reasoned about by the graph and index
+// layers without losing original ownership.
+func (s *ProjectState) indexModuleSymbols(module *symbols.Module) {
+	for _, fun := range module.ChildrenFunctions {
+		s.fqnIndex.Insert(fun)
+		s.receiverMethodIndex.Insert(fun, fun.GetDocumentURI())
+	}
+	for _, variable := range module.Variables {
+		s.fqnIndex.Insert(variable)
+	}
+	for _, constDef := range module.ConstDefs {
+		s.fqnIndex.Insert(constDef)
+	}
+	for _, enum := range module.Enums {
+		s.fqnIndex.Insert(enum)
+	}
+	for _, fault := range module.Faults {
+		s.fqnIndex.Insert(fault)
+	}
+	for _, strukt := range module.Structs {
+		s.fqnIndex.Insert(strukt)
+	}
+	for _, bitstruct := range module.Bitstructs {
+		s.fqnIndex.Insert(bitstruct)
+	}
+	for _, def := range module.Defs {
+		s.fqnIndex.Insert(def)
+	}
+	for _, distinct := range module.Distincts {
+		s.fqnIndex.Insert(distinct)
+	}
+	for _, interf := range module.Interfaces {
+		s.fqnIndex.Insert(interf)
 	}
 }
 
