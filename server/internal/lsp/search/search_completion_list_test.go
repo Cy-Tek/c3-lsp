@@ -3502,6 +3502,58 @@ fn void test()
 	assert.Equal(t, "fault", *completionList[0].Detail)
 }
 
+func TestBuildCompletionList_optional_catch_escape_unwrapped_receiver_suggests_members(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	appSource, position := parseBodyWithCursor(`module aoc;
+
+import aoc::year_2026;
+
+fn int main()
+{
+	YearHarness? year = year_2026::initialize_year();
+	if (catch err = year)
+	{
+		return 1;
+	}
+	year.|||
+}`)
+	state.registerDoc("main.c3", appSource)
+	state.registerDoc("harness.c3", `module aoc;
+
+interface Printable {}
+
+struct YearHarness (Printable)
+{
+	int year;
+}
+
+fn void YearHarness.deinit(&self) {}
+`)
+	state.registerDoc("days.c3", `module aoc::year_2026;
+
+fn YearHarness? initialize_year()
+{
+	YearHarness harness;
+	return harness;
+}
+`)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "main.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "year")
+	assertCompletionKind(t, completionList, "year", protocol.CompletionItemKindField)
+	assertCompletionLabels(t, completionList, "YearHarness.deinit")
+}
+
 func TestBuildCompletionList_locals_and_generic_methods_inside_pool_block(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
