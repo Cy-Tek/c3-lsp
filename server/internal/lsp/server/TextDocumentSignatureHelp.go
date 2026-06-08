@@ -41,7 +41,8 @@ func (h *Server) TextDocumentSignatureHelp(context *glsp.Context, params *protoc
 	}
 
 	callTarget := doc.SourceCode.SymbolInPosition(posOption.Get(), h.state.GetUnitModulesByDoc(docId))
-	omitImplicitReceiver := function.FunctionType() == symbols.Method && callTarget.HasAccessPath()
+	receiverBoundCall := function.GetTypeIdentifier() != "" && callTarget.HasAccessPath()
+	omitImplicitReceiver := receiverBoundCall
 	argsToStringify, parameters := signatureHelpParameters(function, omitImplicitReceiver)
 
 	// Count number of commas (,) written from previous `(`

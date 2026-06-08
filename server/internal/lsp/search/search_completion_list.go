@@ -57,6 +57,88 @@ func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Posi
 	return (!containsModulePathSeparator && !containsChainSeparator) || (containsModulePathSeparator && !containsChainSeparator), sentence
 }
 
+// importCompletionContext captures a completion request located in the module
+// target portion of an import declaration. Import targets are not ordinary
+// in-scope symbols: they must discover modules before those modules are
+// imported, and they must not offer functions, types, locals, or keywords.
+type importCompletionContext struct {
+	isImport  bool
+	target    string
+	editRange protocol.Range
+}
+
+// importCompletionContextAtCursor detects a simple import target by reading the
+// current physical line up to cursorPosition. The parser may not have a usable
+// module range while the import declaration is incomplete, so this intentionally
+// uses raw source text and accepts only the module-path characters valid before
+// an import semicolon or attribute list.
+func importCompletionContextAtCursor(doc *document.Document, cursorPosition symbols.Position) importCompletionContext {
+	if doc.SourceCode.PositionIsPastLastLine(cursorPosition) {
+		return importCompletionContext{}
+	}
+
+	cursorIndex := cursorPosition.IndexIn(doc.SourceCode.Text)
+	if cursorIndex < 0 {
+		return importCompletionContext{}
+	}
+	if cursorIndex > len(doc.SourceCode.Text) {
+		cursorIndex = len(doc.SourceCode.Text)
+	}
+
+	lineStartIndex := strings.LastIndex(doc.SourceCode.Text[:cursorIndex], "\n") + 1
+	linePrefix := doc.SourceCode.Text[lineStartIndex:cursorIndex]
+	trimmedPrefix := strings.TrimLeft(linePrefix, " \t")
+	leadingIndent := len(linePrefix) - len(trimmedPrefix)
+
+	if !strings.HasPrefix(trimmedPrefix, "import") {
+		return importCompletionContext{}
+	}
+
+	afterKeyword := strings.TrimPrefix(trimmedPrefix, "import")
+	if afterKeyword == "" {
+		return importCompletionContext{}
+	}
+	if afterKeyword[0] != ' ' && afterKeyword[0] != '\t' {
+		return importCompletionContext{}
+	}
+
+	targetStartInTrimmed := len("import")
+	for targetStartInTrimmed < len(trimmedPrefix) && (trimmedPrefix[targetStartInTrimmed] == ' ' || trimmedPrefix[targetStartInTrimmed] == '\t') {
+		targetStartInTrimmed++
+	}
+
+	target := trimmedPrefix[targetStartInTrimmed:]
+	if !isImportCompletionTargetPrefix(target) {
+		return importCompletionContext{}
+	}
+
+	targetStartCharacter := uint(leadingIndent + targetStartInTrimmed)
+	return importCompletionContext{
+		isImport: true,
+		target:   target,
+		editRange: protocol_utils.NewLSPRange(
+			uint32(cursorPosition.Line),
+			uint32(targetStartCharacter),
+			uint32(cursorPosition.Line),
+			uint32(cursorPosition.Character),
+		),
+	}
+}
+
+// isImportCompletionTargetPrefix reports whether target is still the module path
+// prefix part of an import declaration. Once the line contains whitespace,
+// attributes, or a semicolon after the target, completion should fall back to
+// normal behavior instead of rewriting non-target text.
+func isImportCompletionTargetPrefix(target string) bool {
+	for _, r := range target {
+		if utils.IsAZ09_(r) || r == ':' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // recoverDotTriggerAccessPath builds a synthetic chain context when the completion
 // request was triggered by "." and the client reports the cursor before the dot
 // is inserted in the document text.
@@ -259,12 +341,38 @@ func completionItemForLanguageToken(label string, kind protocol.CompletionItemKi
 	return item
 }
 
+// completionItemForModule builds a module completion that replaces the import
+// target or module-path token currently under the cursor with completionLabel.
+func completionItemForModule(module symbols.Indexable, completionLabel string, editRange protocol.Range) protocol.CompletionItem {
+	return protocol.CompletionItem{
+		Label: completionLabel,
+		Kind:  cast.ToPtr(module.GetKind()),
+		TextEdit: protocol.TextEdit{
+			NewText: completionLabel,
+			Range:   editRange,
+		},
+		Documentation: GetCompletableDocComment(module),
+		Detail:        GetCompletionDetail(module),
+	}
+}
+
 // currentModuleAtPosition finds the module declaration that owns position in
 // docId. Completion uses this to decide which fully qualified modules may also
 // be referenced through a relative module path from the current scope.
 func currentModuleAtPosition(docId string, position symbols.Position, state *l.ProjectState) option.Option[*symbols.Module] {
-	for _, module := range state.GetUnitModulesByDoc(docId).Modules() {
+	unitModules := state.GetUnitModulesByDoc(docId)
+	if unitModules == nil {
+		return option.None[*symbols.Module]()
+	}
+
+	for _, module := range unitModules.Modules() {
 		if module.GetDocumentRange().HasPosition(position) {
+			return option.Some(module)
+		}
+	}
+
+	if moduleName := unitModules.FindContextModuleInCursorPosition(position); moduleName != "" {
+		if module := unitModules.Get(moduleName); module != nil {
 			return option.Some(module)
 		}
 	}
@@ -521,7 +629,14 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	}
 
 	parentType := lexicalReceiver.Get()
-	methodLookup := newMethodCompletionLookupContext(s, state, doc.URI, position)
+	methodLookupState := state
+	if symbolInPosition.PrevAccessPath().Text() == "self" {
+		_, _, speculativeState := s.retryWithPlaceholder(doc, position, state)
+		if speculativeState != nil {
+			methodLookupState = speculativeState
+		}
+	}
+	methodLookup := newMethodCompletionLookupContext(s, methodLookupState, doc.URI, position)
 	items := []protocol.CompletionItem{}
 
 	switch typedParent := parentType.(type) {
@@ -551,6 +666,73 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	}
 
 	return items
+}
+
+// buildImportCompletionItems returns module-only completions for an import
+// target. Unlike ordinary completion, this intentionally scans every canonical
+// module because the target module is often not imported yet.
+func (s *Search) buildImportCompletionItems(
+	doc *document.Document,
+	position symbols.Position,
+	state *l.ProjectState,
+	importContext importCompletionContext,
+) []protocol.CompletionItem {
+	currentModule := currentModuleAtPosition(doc.URI, position, state)
+	var currentModulePtr *symbols.Module
+	if currentModule.IsSome() {
+		currentModulePtr = currentModule.Get()
+	}
+
+	moduleContext := modulePathCompletionContextFromSentence(importContext.target)
+	seenLabels := make(map[string]bool)
+	var items []protocol.CompletionItem
+
+	if moduleContext.modulePath.IsSome() {
+		params := FindSymbolsParams{
+			docId:              doc.URI,
+			scopedToModulePath: moduleContext.modulePath,
+			position:           option.Some(position),
+		}
+
+		for _, scopedModule := range s.findModulesInCompletionScope(params, state) {
+			module := scopedModule.module
+			if module.GetModuleString() == moduleContext.modulePath.Get().GetName() {
+				continue
+			}
+			items = appendImportModuleCompletion(items, seenLabels, module, module.GetName(), importContext.target, importContext.editRange)
+		}
+
+		return items
+	}
+
+	for _, module := range state.GetCanonicalModules(doc.URI) {
+		if !moduleVisibleFromCompletionScope(module, currentModulePtr) {
+			continue
+		}
+
+		completionLabel := moduleCompletionLabel(module, importContext.target, currentModule)
+		items = appendImportModuleCompletion(items, seenLabels, module, completionLabel, importContext.target, importContext.editRange)
+	}
+
+	return items
+}
+
+// appendImportModuleCompletion appends module when completionLabel matches the
+// typed import target and has not already been emitted.
+func appendImportModuleCompletion(
+	items []protocol.CompletionItem,
+	seenLabels map[string]bool,
+	module symbols.Indexable,
+	completionLabel string,
+	typedTarget string,
+	editRange protocol.Range,
+) []protocol.CompletionItem {
+	if !strings.HasPrefix(completionLabel, typedTarget) || seenLabels[completionLabel] {
+		return items
+	}
+
+	seenLabels[completionLabel] = true
+	return append(items, completionItemForModule(module, completionLabel, editRange))
 }
 
 // Returns: []CompletionItem | CompletionList | nil
@@ -592,6 +774,14 @@ func (s *Search) BuildCompletionList(
 	symbolInPosition = recoverDotTriggerAccessPath(
 		symbolInPosition,
 		ctx.CompletionTrigger)
+
+	if importContext := importCompletionContextAtCursor(doc, ctx.Position); importContext.isImport {
+		items = append(items, s.buildImportCompletionItems(doc, ctx.Position, state, importContext)...)
+		slices.SortFunc(items, func(a, b protocol.CompletionItem) int {
+			return cmp.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
+		})
+		return items
+	}
 
 	if initializerItems, isInitializerContext := s.buildInitializerCompletionItems(doc, ctx.Position, state); isInitializerContext {
 		return initializerItems
@@ -666,6 +856,12 @@ func (s *Search) BuildCompletionList(
 		if bareDotCompletion && (ctx.CompletionTrigger == "." || symbolInPosition.PrevAccessPath().Text() == "self") {
 			if lexicalReceiver := s.lexicalReceiverIndexableForBareAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
+				if symbolInPosition.PrevAccessPath().Text() == "self" {
+					_, _, speculativeState := s.retryWithPlaceholder(doc, ctx.Position, state)
+					if speculativeState != nil {
+						methodLookup = newMethodCompletionLookupContext(s, speculativeState, doc.URI, ctx.Position)
+					}
+				}
 			}
 		}
 
@@ -717,7 +913,9 @@ func (s *Search) BuildCompletionList(
 				FindDebugger{depth: 0, enabled: true},
 			)
 		} else {
-			methodLookup = newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
+			if methodLookup == nil {
+				methodLookup = newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
+			}
 		}
 
 		items = append(items, initialItems...)
@@ -885,14 +1083,22 @@ func (s *Search) BuildCompletionList(
 		}
 	} else {
 		// Find all symbols in module
+		completionState := state
+		completionDoc := doc
+		if moduleCompletionContext.modulePath.IsNone() {
+			if recoveredDoc, recoveredState := s.retryWithCompletedStatement(doc, ctx.Position, state); recoveredDoc != nil && recoveredState != nil {
+				completionDoc = recoveredDoc
+				completionState = recoveredState
+			}
+		}
 		params := FindSymbolsParams{
 			docId:              doc.URI,
 			scopedToModulePath: moduleCompletionContext.modulePath,
 			position:           option.Some(ctx.Position),
 		}
 		// Search symbols loadable in module located in position
-		scopeSymbols := s.findSymbolsInScope(params, state)
-		currentModule := currentModuleAtPosition(doc.URI, ctx.Position, state)
+		scopeSymbols := s.findSymbolsInScope(params, completionState)
+		currentModule := currentModuleAtPosition(doc.URI, ctx.Position, completionState)
 		seenModuleCompletionLabels := make(map[string]bool)
 
 		for _, storedIdentifier := range scopeSymbols {
@@ -931,7 +1137,7 @@ func (s *Search) BuildCompletionList(
 					Detail:        GetCompletionDetail(storedIdentifier),
 				})
 			} else {
-				completionSymbol := s.refineFoundSymbol(storedIdentifier, doc, state, ctx.Position, FindDebugger{depth: 0})
+				completionSymbol := s.refineFoundSymbol(storedIdentifier, completionDoc, completionState, ctx.Position, FindDebugger{depth: 0})
 				items = append(items, protocol.CompletionItem{
 					Label:         completionSymbol.GetName(),
 					Kind:          cast.ToPtr(completionSymbol.GetKind()),
@@ -1001,6 +1207,36 @@ func (s *Search) retryWithPlaceholder(
 
 	modified, newCursorOffset := patchBrokenSeparators(source, cursorOffset)
 	return s.speculativePlaceholder(doc.URI, modified, newCursorOffset, state)
+}
+
+// retryWithCompletedStatement builds a speculative parse with the current
+// physical statement line terminated after the cursor. This recovers function
+// ranges and local declarations when the user asks for identifier completion
+// inside an unfinished call such as `defer catch sdl::destroyWindow(win`.
+func (s *Search) retryWithCompletedStatement(
+	doc *document.Document,
+	cursorPos symbols.Position,
+	state *l.ProjectState,
+) (*document.Document, *l.ProjectState) {
+	source := doc.SourceCode.Text
+	cursorOffset := cursorPos.IndexIn(source)
+	if cursorOffset < 0 || cursorOffset > len(source) {
+		return nil, nil
+	}
+
+	modified, ok := patchIncompleteStatementAtCursor(source, cursorOffset)
+	if !ok {
+		return nil, nil
+	}
+
+	placeholderDoc := document.NewDocument(doc.URI, modified)
+	parser := p.NewParser(s.logger)
+	speculativeState := state.BuildSpeculativeDocumentState(&placeholderDoc, &parser)
+	if containingModule := currentModuleAtPosition(doc.URI, cursorPos, speculativeState); containingModule.IsNone() {
+		return nil, nil
+	}
+
+	return &placeholderDoc, speculativeState
 }
 
 // containingFunctionRange returns the smallest parsed function range enclosing
@@ -1124,6 +1360,104 @@ func (s *Search) speculativePlaceholder(
 	)
 
 	return &placeholderDoc, placeholderSymbol, speculativeState
+}
+
+// patchIncompleteStatementAtCursor inserts the smallest likely statement suffix
+// at the end of the cursor's physical line. It intentionally leaves all bytes
+// before and at the cursor unchanged, so completion token ranges continue to
+// refer to the user's real source text.
+func patchIncompleteStatementAtCursor(source string, cursorOffset int) (string, bool) {
+	if cursorOffset < 0 || cursorOffset > len(source) {
+		return "", false
+	}
+
+	lineStart := strings.LastIndex(source[:cursorOffset], "\n") + 1
+	lineEnd := len(source)
+	if newlineIndex := strings.IndexByte(source[cursorOffset:], '\n'); newlineIndex >= 0 {
+		lineEnd = cursorOffset + newlineIndex
+	}
+
+	line := source[lineStart:lineEnd]
+	if !incompleteStatementLineIsRecoverable(line, cursorOffset-lineStart) {
+		return "", false
+	}
+
+	suffix := statementRecoverySuffix(line)
+	if suffix == "" {
+		return "", false
+	}
+
+	return source[:lineEnd] + suffix + source[lineEnd:], true
+}
+
+// incompleteStatementLineIsRecoverable reports whether the cursor line is a
+// statement-like expression that can safely be terminated in a speculative parse.
+func incompleteStatementLineIsRecoverable(line string, cursorColumn int) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasSuffix(trimmed, ";") || strings.HasSuffix(trimmed, "{") || strings.HasSuffix(trimmed, "}") {
+		return false
+	}
+	if cursorColumn < 0 || cursorColumn > len(line) {
+		return false
+	}
+
+	beforeCursor := line[:cursorColumn]
+	afterCursor := line[cursorColumn:]
+	return strings.Contains(beforeCursor, "(") || strings.Contains(afterCursor, ")")
+}
+
+// statementRecoverySuffix closes any unbalanced parentheses on line and then
+// terminates the line as a statement.
+func statementRecoverySuffix(line string) string {
+	parenDepth := statementLineParenDepth(line)
+	if parenDepth < 0 {
+		parenDepth = 0
+	}
+
+	return strings.Repeat(")", parenDepth) + ";"
+}
+
+// statementLineParenDepth returns the net open parenthesis count on a single
+// physical source line, ignoring string literals and line comments.
+func statementLineParenDepth(line string) int {
+	depth := 0
+	inString := false
+	escaped := false
+
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+
+		if ch == '"' {
+			inString = true
+			continue
+		}
+		if ch == '/' && i+1 < len(line) && line[i+1] == '/' {
+			break
+		}
+
+		switch ch {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+	}
+
+	return depth
 }
 
 // patchBrokenSeparators finds every bare "." and bare "::" in source and

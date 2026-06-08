@@ -281,6 +281,64 @@ fn void ColorBuffer.draw_grid(&self, int size = 10)
 	assert.Contains(t, labels, "ColorBuffer.set_pixel")
 }
 
+func TestBuildCompletionList_bare_dot_method_self_includes_methods_declared_after_incomplete_access(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module ge2d;
+
+import std::io;
+
+struct Game {
+	void* data;
+}
+
+fn void? Game.init(&self) {
+	io::printn("Game initialized");
+}
+
+fn void? Game.run(&self) {
+	while (true) {
+		self.process_input();
+		self.update();
+		self.|||
+	}
+}
+
+fn void? Game.process_input(&self) {
+}
+
+fn void? Game.update(&self) {
+}
+
+fn void? Game.render(&self) {
+}
+
+fn void Game.destroy(&self) {
+}`)
+	state.registerDoc("game.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "game.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(
+		t,
+		completionList,
+		"data",
+		"Game.init",
+		"Game.run",
+		"Game.process_input",
+		"Game.update",
+		"Game.render",
+		"Game.destroy",
+	)
+}
+
 func TestContainingFunctionRange_falls_back_to_text_for_bare_dot_after_control_flow_parse_collapse(t *testing.T) {
 	state := NewTestState()
 	source, position := parseBodyWithCursor(`module app;
@@ -3596,6 +3654,95 @@ func TestBuildCompletionList_locals_and_generic_methods_inside_pool_block(t *tes
 	})
 }
 
+func TestBuildCompletionList_local_variable_inside_incomplete_function_call_argument(t *testing.T) {
+	cases := []struct {
+		name string
+		call string
+	}{
+		{
+			name: "closed call",
+			call: "defer catch sdl::destroyWindow(windo|||)",
+		},
+		{
+			name: "missing closing parenthesis",
+			call: "defer catch sdl::destroyWindow(windo|||",
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			state := NewTestState()
+			search := NewSearchWithoutLog()
+
+			state.registerDoc("sdl.c3i", `module sdl;
+
+typedef Window = void;
+typedef Renderer = void;
+
+const uint INIT_EVERYTHING = 0;
+const int WINDOWPOS_CENTERED_MASK = 0;
+
+fn int init(uint flags) {}
+fn void quit() {}
+fn Window* createWindow(ZString title, int x, int y, int w, int h, uint flags) {}
+fn Renderer* createRenderer(Window* window, int index, uint flags) {}
+fn ZString getError() {}
+fn void destroyWindow(Window* window) {}
+fn void warpMouseInWindow(Window* window, int x, int y) {}`)
+
+			appSource, position := parseBodyWithCursor(`module ge2d;
+import sdl;
+import std::io;
+
+faultdef SDL_INIT_FAILED;
+faultdef SDL_WINDOW_CREATION_FAILED;
+faultdef SDL_RENDERER_CREATION_FAILED;
+
+fn void? init()
+{
+	if (sdl::init(sdl::INIT_EVERYTHING) != 0) {
+		io::eprintn("Failed to initialize SDL");
+		return SDL_INIT_FAILED~;
+	}
+	defer catch sdl::quit();
+
+	Window* window = sdl::createWindow(
+		"2d Game Engine",
+		sdl::WINDOWPOS_CENTERED_MASK,
+		sdl::WINDOWPOS_CENTERED_MASK,
+		800,
+		600,
+		0
+	);
+	if (!window) {
+		io::eprintf("Failed to create window: %s", sdl::getError());
+		return SDL_WINDOW_CREATION_FAILED~;
+	}
+
+	` + tt.call + `
+
+	Renderer* renderer = sdl::createRenderer(window, -1, 0);
+	if (!renderer) {
+		io::eprintf("Failed to create renderer: %s", sdl::getError());
+		return SDL_RENDERER_CREATION_FAILED~;
+	}
+}`)
+			state.registerDoc("game.c3", appSource)
+
+			completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+				context.CursorContext{
+					Position: position,
+					DocURI:   "game.c3",
+				},
+				&state.state,
+			))
+			labels := completionLabelsByKind(completionList)
+
+			assert.Contains(t, labels["window"], protocol.CompletionItemKindVariable, "expected local window variable in %s completion, got: %v", tt.name, completionList)
+		})
+	}
+}
+
 func TestBuildCompletionList_stdlib_generic_struct_field_methods_from_cache(t *testing.T) {
 	version := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
 	cacheFile, err := stdlib.GetStdlibCacheFile(version)
@@ -3714,6 +3861,166 @@ func TestBuildCompletionList_cross_module_functions_with_module_path(t *testing.
 	assert.True(t, foundMin, "Expected 'min' in completion list, got: %v", completionList)
 	assert.True(t, foundMax, "Expected 'max' in completion list, got: %v", completionList)
 	assert.True(t, foundType, "Expected 'Type' in completion list, got: %v", completionList)
+}
+
+func TestBuildCompletionList_luaBindingFunctionAfterNestedUnion(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc(
+		"lua.c3i",
+		`module lua;
+
+alias Alloc = fn void*(void* ud, void* ptr, usz osize, usz nsize);
+typedef State = void;
+alias CFunction = fn int(State* state);
+const OK = 0;
+
+struct MaxAlign
+{
+	double u;
+}
+
+struct Buffer
+{
+	char* b;
+	union init
+	{
+		MaxAlign align;
+		char[1024] buffer;
+	}
+}
+
+extern fn State* newstate(Alloc f, void* ud, uint seed) @cname("lua_newstate");`)
+
+	source, position := parseBodyWithCursor(`module app;
+import lua;
+
+fn void test() {
+	lua::new|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state))
+
+	assertCompletionKind(t, completionList, "newstate", protocol.CompletionItemKindFunction)
+}
+
+func TestBuildCompletionList_luaBindingFunctionAfterDebugStruct(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc(
+		"lua.c3i",
+		`module lua;
+
+typedef State = void;
+typedef CallInfo = void;
+alias Number = double;
+alias Integer = CLongLong;
+alias Unsigned = CULongLong;
+alias KContext = iptr;
+alias CFunction = fn int(State* state);
+alias Alloc = fn void*(void* ud, void* ptr, usz osize, usz nsize);
+const IDSIZE = 60;
+const OK = 0;
+
+struct Reg
+{
+	ZString name;
+	CFunction func;
+}
+
+struct MaxAlign
+{
+	Number n;
+	double u;
+	void* s;
+	Integer i;
+	CLong l;
+}
+
+struct Buffer
+{
+	char* b;
+	usz size;
+	usz n;
+	State* state;
+	union init
+	{
+		MaxAlign align;
+		char[1024] buffer;
+	}
+}
+
+struct Stream
+{
+	void* f;
+	CFunction closef;
+}
+
+struct Debug
+{
+	int event;
+	ZString name;
+	ZString namewhat;
+	ZString what;
+	ZString source;
+	usz srclen;
+	int currentline;
+	int linedefined;
+	int lastlinedefined;
+	char nups;
+	char nparams;
+	char isvararg;
+	char extraargs;
+	char istailcall;
+	int ftransfer;
+	int ntransfer;
+	char[IDSIZE] short_src;
+	CallInfo* i_ci;
+}
+
+extern ZString ident @cname("lua_ident");
+extern fn State* newstate(Alloc f, void* ud, uint seed) @cname("lua_newstate");
+extern fn void close(State* state) @cname("lua_close");`)
+
+	source, position := parseBodyWithCursor(`module app;
+import lua;
+
+fn void test() {
+	lua::new|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state))
+
+	assertCompletionKind(t, completionList, "newstate", protocol.CompletionItemKindFunction)
+
+	source, position = parseBodyWithCursor(`module app;
+import lua;
+
+fn void test() {
+	lua::clo|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList = filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state))
+
+	assertCompletionKind(t, completionList, "close", protocol.CompletionItemKindFunction)
 }
 
 // buildSDLModulePathCompletionFixture registers an SDL-shaped module graph
@@ -4229,6 +4536,57 @@ func TestBuildCompletionList_suggests_current_submodule_by_relative_name(t *test
 	assert.Equal(t, protocol.CompletionItemKindModule, *submoduleCompletion.Get().Kind)
 	textEdit := submoduleCompletion.Get().TextEdit.(protocol.TextEdit)
 	assert.Equal(t, "sdl3", textEdit.NewText)
+}
+
+func TestBuildCompletionList_importContextSuggestsOnlyModulesIncludingUnimportedPackages(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"imgui.c3",
+		`module ig;
+
+		fn void begin() {}`,
+	)
+	state.registerDoc(
+		"implot.c3",
+		`module ipl;
+
+		fn void plot_line() {}`,
+	)
+	state.registerDoc(
+		"filedialog.c3",
+		`module igfd;
+
+		fn void open_dialog() {}`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+
+fn bool is_gif(String path) { return false; }
+
+import ig|||
+`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "ig", "expected imgui module completion, got: %v", completionList)
+	assert.Contains(t, labels["ig"], protocol.CompletionItemKindModule)
+	assert.Contains(t, labels, "igfd", "expected imgui file dialog module completion, got: %v", completionList)
+	assert.Contains(t, labels["igfd"], protocol.CompletionItemKindModule)
+	assert.NotContains(t, labels, "is_gif", "import completions should not include functions")
+	for _, item := range completionList {
+		require.NotNil(t, item.Kind)
+		assert.Equal(t, protocol.CompletionItemKindModule, *item.Kind, "import completion %q was not a module", item.Label)
+	}
 }
 
 func TestBuildCompletionList_resolves_current_submodule_members_without_import(t *testing.T) {
@@ -5490,6 +5848,60 @@ func TestPatchBrokenSeparators(t *testing.T) {
 			result, newOffset := patchBrokenSeparators(tt.source, tt.cursorOffset)
 			assert.Equal(t, tt.expectedSource, result, "patched source mismatch")
 			assert.Equal(t, tt.expectedOffset, newOffset, "adjusted cursor offset mismatch")
+		})
+	}
+}
+
+func TestPatchIncompleteStatementAtCursor(t *testing.T) {
+	cases := []struct {
+		name           string
+		source         string
+		expectedSource string
+		shouldPatch    bool
+	}{
+		{
+			name:           "unclosed function call argument",
+			source:         "defer catch sdl::destroyWindow(windo|||\nRenderer* renderer;",
+			expectedSource: "defer catch sdl::destroyWindow(windo);\nRenderer* renderer;",
+			shouldPatch:    true,
+		},
+		{
+			name:           "closed function call without semicolon",
+			source:         "defer catch sdl::destroyWindow(windo)|||\nRenderer* renderer;",
+			expectedSource: "defer catch sdl::destroyWindow(windo);\nRenderer* renderer;",
+			shouldPatch:    true,
+		},
+		{
+			name:           "already terminated statement",
+			source:         "defer catch sdl::destroyWindow(window);|||\nRenderer* renderer;",
+			expectedSource: "defer catch sdl::destroyWindow(window);\nRenderer* renderer;",
+			shouldPatch:    false,
+		},
+		{
+			name:           "parentheses inside string literal do not affect suffix",
+			source:         "io::printf(\"(\", windo|||\nRenderer* renderer;",
+			expectedSource: "io::printf(\"(\", windo);\nRenderer* renderer;",
+			shouldPatch:    true,
+		},
+		{
+			name:           "plain identifier line is not patched",
+			source:         "windo|||\nRenderer* renderer;",
+			expectedSource: "windo\nRenderer* renderer;",
+			shouldPatch:    false,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			source, position := parseBodyWithCursor(tt.source)
+			result, ok := patchIncompleteStatementAtCursor(source, position.IndexIn(source))
+
+			assert.Equal(t, tt.shouldPatch, ok)
+			if tt.shouldPatch {
+				assert.Equal(t, tt.expectedSource, result)
+			} else {
+				assert.Equal(t, "", result)
+			}
 		})
 	}
 }

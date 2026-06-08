@@ -598,6 +598,27 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 	assert.Same(t, module.Children()[10], module.Defs["@macro_alias"])
 }
 
+func TestExtractSymbols_finds_definition_for_function_alias_with_named_parameters(t *testing.T) {
+	source := `module lua;
+alias CFunction = fn int(State* state);
+const OK = 0;
+extern fn State* newstate(CFunction f, void* ud) @cname("lua_newstate");
+extern fn void close(State* state) @cname("lua_close");
+`
+	doc := document.NewDocument("lua.c3i", source)
+	parser := createParser()
+
+	symbols, _ := parser.ParseSymbols(&doc)
+	module := symbols.Get("lua")
+
+	assert.Contains(t, module.Defs, "CFunction")
+	assert.Contains(t, module.Variables, "OK")
+	newstate := module.GetChildrenFunctionByName("newstate")
+	assert.True(t, newstate.IsSome(), "newstate extern function was not found")
+	close := module.GetChildrenFunctionByName("close")
+	assert.True(t, close.IsSome(), "close extern function was not found")
+}
+
 func TestExtractSymbols_finds_distinct(t *testing.T) {
 	source := `module mod;
 	<* docs *>

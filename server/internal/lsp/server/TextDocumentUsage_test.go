@@ -98,6 +98,39 @@ fn void draw()
 	assert.Equal(t, "Rect* rect", signature.Parameters[0].Label)
 }
 
+func TestTextDocumentSignatureHelpOmitsImplicitMacroMethodReceiver(t *testing.T) {
+	server := newUsageTestServer(t)
+	source, position := parseUsageBodyWithCursor(`module app;
+
+struct State {}
+
+macro State.open_libraries(State* self, any*... args) {}
+
+fn void main()
+{
+	State lua;
+	lua.open_libraries(|||)
+}`)
+	appURI := "file:///tmp/app.c3"
+	registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+	signatureHelp, err := server.TextDocumentSignatureHelp(nil, &protocol.SignatureHelpParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, signatureHelp)
+	require.Len(t, signatureHelp.Signatures, 1)
+
+	signature := signatureHelp.Signatures[0]
+	assert.Equal(t, "app::State.open_libraries(any*[] args)", signature.Label)
+	assert.Len(t, signature.Parameters, 1)
+	assert.Equal(t, "any*[] args", signature.Parameters[0].Label)
+}
+
 func TestTextDocumentSignatureHelpShowsDefaultArguments(t *testing.T) {
 	server := newUsageTestServer(t)
 	source, position := parseUsageBodyWithCursor(`module app;

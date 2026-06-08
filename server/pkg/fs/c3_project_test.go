@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"archive/zip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -165,6 +166,28 @@ func TestResolveDependencies_Found(t *testing.T) {
 	assert.Equal(t, libDir, results[0].Path)
 }
 
+func TestResolveDependencies_FoundArchive(t *testing.T) {
+	tmpDir := t.TempDir()
+	projectDir := filepath.Join(tmpDir, "project")
+	libDir := filepath.Join(projectDir, "lib")
+	c3lArchive := filepath.Join(libDir, "mylib.c3l")
+	require.NoError(t, os.MkdirAll(libDir, 0755))
+	require.NoError(t, writeZipArchive(c3lArchive, map[string]string{
+		"mylib.c3i": "module mylib;",
+	}))
+
+	config := &C3ProjectConfig{
+		DependencySearchPaths: []string{"lib"},
+		Dependencies:          []string{"mylib"},
+	}
+
+	results := ResolveDependencies(projectDir, config)
+	require.Len(t, results, 1)
+	assert.True(t, results[0].Found)
+	assert.Equal(t, "mylib", results[0].Name)
+	assert.Equal(t, c3lArchive, results[0].Path)
+}
+
 func TestResolveDependencies_NotFound(t *testing.T) {
 	tmpDir := t.TempDir()
 	projectDir := filepath.Join(tmpDir, "project")
@@ -316,8 +339,89 @@ func TestScanDependencyForC3_NoManifestFallsBackToTopLevel(t *testing.T) {
 	assert.Contains(t, names, "api.c3i")
 }
 
+func TestScanDependencyForC3_ManifestWithoutSourcesFallsBackToTopLevel(t *testing.T) {
+	tmpDir := t.TempDir()
+	c3lDir := filepath.Join(tmpDir, "imgui.c3l")
+	require.NoError(t, os.MkdirAll(c3lDir, 0755))
+
+	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "manifest.json"), []byte(`{
+		"provides": "imgui",
+		"targets": {
+			"macos-aarch64": {
+				"linked-libraries": ["cimgui", "cimplot", "filedialog"]
+			}
+		}
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "imgui.c3"), []byte("module ig;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "implot.c3"), []byte("module ipl;"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(c3lDir, "filedialog.c3"), []byte("module igfd;"), 0644))
+
+	files, err := ScanDependencyForC3(c3lDir)
+	require.NoError(t, err)
+
+	var names []string
+	for _, file := range files {
+		names = append(names, filepath.Base(file))
+	}
+	assert.ElementsMatch(t, []string{"imgui.c3", "implot.c3", "filedialog.c3"}, names)
+}
+
+func TestScanDependencyForC3_ArchiveNoManifestFallsBackToTopLevel(t *testing.T) {
+	tmpDir := t.TempDir()
+	c3lArchive := filepath.Join(tmpDir, "mylib.c3l")
+	require.NoError(t, writeZipArchive(c3lArchive, map[string]string{
+		"api.c3i":                 "module mylib;",
+		"types.c3":                "module mylib;",
+		"stubs.c":                 "// ignored",
+		"linux-x64/platform.c3":   "module ignored;",
+		"linux-x64/libmylib.a":    "",
+		"nested/also_ignored.c3i": "module ignored;",
+	}))
+
+	files, err := ScanDependencyForC3(c3lArchive)
+	assert.NoError(t, err)
+	assert.Len(t, files, 2)
+
+	var names []string
+	for _, file := range files {
+		names = append(names, filepath.Base(file))
+		content, readErr := os.ReadFile(file)
+		require.NoError(t, readErr)
+		assert.Contains(t, string(content), "module mylib;")
+	}
+	assert.Contains(t, names, "api.c3i")
+	assert.Contains(t, names, "types.c3")
+}
+
 func TestScanDependencyForC3_NonexistentDir(t *testing.T) {
 	files, err := ScanDependencyForC3("/nonexistent/path")
 	assert.Error(t, err)
 	assert.Nil(t, files)
+}
+
+// writeZipArchive creates a minimal .c3l-style zip archive for dependency
+// resolution tests. Entry names are written exactly as provided so tests can
+// exercise top-level source files, nested platform directories, and manifest
+// source matching without depending on fixture files.
+func writeZipArchive(path string, entries map[string]string) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	writer := zip.NewWriter(file)
+	defer writer.Close()
+
+	for name, content := range entries {
+		entry, err := writer.Create(name)
+		if err != nil {
+			return err
+		}
+		if _, err := entry.Write([]byte(content)); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

@@ -1,8 +1,12 @@
 package fs
 
 import (
+	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,7 +39,8 @@ type C3LibraryManifest struct {
 type DependencyResolution struct {
 	// Name is the dependency name as declared in project.json.
 	Name string
-	// Path is the resolved absolute path to the .c3l directory, empty if not found.
+	// Path is the resolved absolute path to the .c3l directory or archive,
+	// empty when no matching dependency was found.
 	Path string
 	// Found indicates whether the dependency was located.
 	Found bool
@@ -245,10 +250,10 @@ func FindC3ProjectRoot(startDir string) (root string, found bool, err error) {
 }
 
 // ResolveDependencies resolves each dependency declared in the project config by
-// searching for <dep-name>.c3l directories under each dependency-search-path.
+// searching for <dep-name>.c3l directories or archives under each dependency-search-path.
 // Search paths are resolved relative to projectDir.
 //
-// The C3 compiler resolves dependencies by looking for a directory named
+// The C3 compiler resolves dependencies by looking for a package named
 // "<dependency>.c3l" under each path listed in "dependency-search-paths".
 // The search paths themselves are relative to the project.json location.
 func ResolveDependencies(projectDir string, config *C3ProjectConfig) []DependencyResolution {
@@ -269,10 +274,12 @@ func ResolveDependencies(projectDir string, config *C3ProjectConfig) []Dependenc
 			}
 			absSearchPath = filepath.Clean(absSearchPath)
 
-			// Look for <dep-name>.c3l directory
+			// Look for <dep-name>.c3l as either an unpacked directory or an
+			// archive file. c3c accepts fetched .c3l archives directly, while
+			// local development often uses unpacked directories.
 			c3lDir := filepath.Join(absSearchPath, dep+".c3l")
 			info, err := os.Stat(c3lDir)
-			if err == nil && info.IsDir() {
+			if err == nil && (info.IsDir() || info.Mode().IsRegular()) {
 				resolution.Path = c3lDir
 				resolution.Found = true
 				break
@@ -285,13 +292,27 @@ func ResolveDependencies(projectDir string, config *C3ProjectConfig) []Dependenc
 	return results
 }
 
-// ScanDependencyForC3 scans a resolved .c3l library directory for .c3 and .c3i files.
+// ScanDependencyForC3 scans a resolved .c3l library directory or archive for
+// .c3 and .c3i files.
 //
 // If manifest.json declares sources, the scan follows those source entries so
 // libraries that keep code under src/** are indexed the same way the C3 compiler
 // sees them. Without a manifest source list, it falls back to the historical
-// top-level scan of the .c3l directory.
+// top-level scan of the .c3l package. Archive entries are extracted into the
+// LSP cache and returned as normal filesystem paths so the rest of the parser
+// pipeline can read them with the same path-based document flow as directories.
 func ScanDependencyForC3(c3lPath string) ([]string, error) {
+	info, err := os.Stat(c3lPath)
+	if err != nil {
+		return nil, fmt.Errorf("error reading .c3l package %s: %w", c3lPath, err)
+	}
+	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf(".c3l package %s is neither a directory nor a regular file", c3lPath)
+		}
+		return scanArchiveDependencyForC3(c3lPath, info)
+	}
+
 	manifest, err := readC3LibraryManifest(c3lPath)
 	if err != nil {
 		return nil, err
@@ -301,6 +322,202 @@ func ScanDependencyForC3(c3lPath string) ([]string, error) {
 	}
 
 	return scanTopLevelC3Files(c3lPath)
+}
+
+// scanArchiveDependencyForC3 scans a fetched .c3l zip archive for source files
+// and extracts the selected entries into a deterministic cache directory. The
+// cache key includes the archive path, size, and modification time so replacing
+// a package at the same path produces a fresh extraction location.
+func scanArchiveDependencyForC3(c3lPath string, info os.FileInfo) ([]string, error) {
+	reader, err := zip.OpenReader(c3lPath)
+	if err != nil {
+		return nil, fmt.Errorf("error opening .c3l archive %s: %w", c3lPath, err)
+	}
+	defer reader.Close()
+
+	manifest, err := readC3LibraryManifestFromArchive(&reader.Reader)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := topLevelC3ArchiveEntries(reader.File)
+	if manifest != nil && len(manifest.Sources) > 0 {
+		entries = c3ArchiveEntriesForSources(reader.File, manifest.Sources)
+	}
+
+	extractRoot, err := c3LibraryArchiveCacheRoot(c3lPath, info)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.RemoveAll(extractRoot); err != nil {
+		return nil, fmt.Errorf("error clearing .c3l archive cache %s: %w", extractRoot, err)
+	}
+	if err := os.MkdirAll(extractRoot, 0755); err != nil {
+		return nil, fmt.Errorf("error creating .c3l archive cache %s: %w", extractRoot, err)
+	}
+
+	files := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		extractedPath, err := extractArchiveSourceEntry(extractRoot, entry)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, extractedPath)
+	}
+
+	return files, nil
+}
+
+// readC3LibraryManifestFromArchive reads manifest.json from an archive and
+// returns nil when the package has no manifest entry.
+func readC3LibraryManifestFromArchive(reader *zip.Reader) (*C3LibraryManifest, error) {
+	for _, entry := range reader.File {
+		if filepath.Clean(entry.Name) != "manifest.json" {
+			continue
+		}
+
+		content, err := readArchiveEntry(entry)
+		if err != nil {
+			return nil, fmt.Errorf("error reading manifest.json in archive: %w", err)
+		}
+
+		var manifest C3LibraryManifest
+		if err := json.Unmarshal(normalizeC3JSON(content), &manifest); err != nil {
+			return nil, fmt.Errorf("error parsing manifest.json in archive: %w", err)
+		}
+		return &manifest, nil
+	}
+
+	return nil, nil
+}
+
+// topLevelC3ArchiveEntries returns only top-level .c3/.c3i entries from an
+// archive, matching the fallback used for unpacked packages without manifest
+// sources.
+func topLevelC3ArchiveEntries(entries []*zip.File) []*zip.File {
+	var sources []*zip.File
+	seen := make(map[string]bool)
+	for _, entry := range entries {
+		cleanName, ok := cleanArchiveEntryName(entry.Name)
+		if !ok || strings.Contains(cleanName, "/") {
+			continue
+		}
+		if appendArchiveEntry(entry, cleanName, seen) {
+			sources = append(sources, entry)
+		}
+	}
+	return sources
+}
+
+// c3ArchiveEntriesForSources expands a manifest source list against archive
+// entries. It supports direct files, directory prefixes, and the common
+// recursive /** suffix used by C3 project and library manifests.
+func c3ArchiveEntriesForSources(entries []*zip.File, sources []string) []*zip.File {
+	var files []*zip.File
+	seen := make(map[string]bool)
+
+	for _, source := range sources {
+		source = filepath.ToSlash(filepath.Clean(source))
+		recursive := strings.HasSuffix(source, "/**")
+		if recursive {
+			source = strings.TrimSuffix(source, "/**")
+		}
+		source = strings.Trim(source, "/")
+
+		for _, entry := range entries {
+			cleanName, ok := cleanArchiveEntryName(entry.Name)
+			if !ok || !archiveEntryMatchesSource(cleanName, source, recursive) {
+				continue
+			}
+			if appendArchiveEntry(entry, cleanName, seen) {
+				files = append(files, entry)
+			}
+		}
+	}
+
+	return files
+}
+
+// archiveEntryMatchesSource reports whether a sanitized archive entry belongs
+// to a manifest source. Directory sources match all nested entries, recursive
+// sources do the same explicitly, and file sources match exactly.
+func archiveEntryMatchesSource(entryName string, source string, recursive bool) bool {
+	if source == "." || source == "" {
+		return recursive || !strings.Contains(entryName, "/")
+	}
+	if entryName == source {
+		return true
+	}
+	return recursive && strings.HasPrefix(entryName, source+"/")
+}
+
+// appendArchiveEntry records a source archive entry once and returns whether it
+// should be appended to the caller's result slice.
+func appendArchiveEntry(entry *zip.File, cleanName string, seen map[string]bool) bool {
+	if entry.FileInfo().IsDir() || !isC3SourcePath(cleanName) || seen[cleanName] {
+		return false
+	}
+	seen[cleanName] = true
+	return true
+}
+
+// extractArchiveSourceEntry writes a single sanitized archive source entry
+// under extractRoot and returns the extracted path.
+func extractArchiveSourceEntry(extractRoot string, entry *zip.File) (string, error) {
+	cleanName, ok := cleanArchiveEntryName(entry.Name)
+	if !ok {
+		return "", fmt.Errorf("unsafe .c3l archive entry path %q", entry.Name)
+	}
+
+	targetPath := filepath.Join(extractRoot, filepath.FromSlash(cleanName))
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+		return "", fmt.Errorf("error creating cache directory for %s: %w", targetPath, err)
+	}
+
+	content, err := readArchiveEntry(entry)
+	if err != nil {
+		return "", fmt.Errorf("error reading .c3l archive entry %s: %w", entry.Name, err)
+	}
+	if err := os.WriteFile(targetPath, content, 0644); err != nil {
+		return "", fmt.Errorf("error writing cached .c3l source %s: %w", targetPath, err)
+	}
+
+	return targetPath, nil
+}
+
+// readArchiveEntry reads one zip entry and closes its underlying stream.
+func readArchiveEntry(entry *zip.File) ([]byte, error) {
+	reader, err := entry.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+
+	return io.ReadAll(reader)
+}
+
+// cleanArchiveEntryName normalizes an archive path and rejects absolute paths
+// or parent-directory escapes before extraction or source matching.
+func cleanArchiveEntryName(name string) (string, bool) {
+	slashName := filepath.ToSlash(name)
+	cleanName := strings.TrimPrefix(filepath.Clean(slashName), string(filepath.Separator))
+	cleanName = filepath.ToSlash(cleanName)
+	if cleanName == "." || cleanName == "" || filepath.IsAbs(slashName) || strings.HasPrefix(cleanName, "../") || cleanName == ".." {
+		return "", false
+	}
+	return cleanName, true
+}
+
+// c3LibraryArchiveCacheRoot returns the cache directory where source entries
+// from an archive should be extracted for parser indexing.
+func c3LibraryArchiveCacheRoot(c3lPath string, info os.FileInfo) (string, error) {
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("error resolving user cache directory: %w", err)
+	}
+
+	hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", c3lPath, info.Size(), info.ModTime().UnixNano())))
+	return filepath.Join(cacheDir, "c3-lsp", "c3l", hex.EncodeToString(hash[:16])), nil
 }
 
 // readC3LibraryManifest reads the manifest source list for a .c3l library. It
@@ -410,8 +627,7 @@ func appendC3FilesRecursive(root string, seen map[string]bool, files *[]string) 
 // appendC3File appends path if it is a C3 source file and has not already been
 // included through another source-list entry.
 func appendC3File(path string, seen map[string]bool, files *[]string) {
-	ext := filepath.Ext(path)
-	if ext != ".c3" && ext != ".c3i" {
+	if !isC3SourcePath(path) {
 		return
 	}
 	clean := filepath.Clean(path)
@@ -420,4 +636,11 @@ func appendC3File(path string, seen map[string]bool, files *[]string) {
 	}
 	seen[clean] = true
 	*files = append(*files, clean)
+}
+
+// isC3SourcePath reports whether a path names a C3 implementation or interface
+// source file.
+func isC3SourcePath(path string) bool {
+	ext := filepath.Ext(path)
+	return ext == ".c3" || ext == ".c3i"
 }
