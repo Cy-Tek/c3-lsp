@@ -17,6 +17,7 @@ import (
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	p "github.com/pherrymason/c3-lsp/pkg/parser"
 	"github.com/pherrymason/c3-lsp/pkg/symbols"
+	"github.com/pherrymason/c3-lsp/pkg/symbols_table"
 	"github.com/pherrymason/c3-lsp/pkg/utils"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
@@ -49,12 +50,47 @@ func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Posi
 		}
 	}
 	sentence := doc.SourceCode.Text[startIndex : index+1]
+	if !isModulePathCompletionSentence(sentence) {
+		return false, ""
+	}
 	// fmt.Println("sentence: ", sentence)
 
 	containsModulePathSeparator := strings.Contains(sentence, ":")
 	containsChainSeparator := strings.Contains(sentence, ".")
 
 	return (!containsModulePathSeparator && !containsChainSeparator) || (containsModulePathSeparator && !containsChainSeparator), sentence
+}
+
+// isModulePathCompletionSentence reports whether sentence contains only C3
+// identifier/module-path characters. The raw backward scanner starts on the
+// previous byte, so punctuation such as "(" or "," can otherwise become a fake
+// module-path prefix and filter all normal scope completions out.
+func isModulePathCompletionSentence(sentence string) bool {
+	if sentence == "" {
+		return false
+	}
+
+	for _, r := range sentence {
+		if utils.IsAZ09_(r) || r == '.' || r == ':' {
+			continue
+		}
+		return false
+	}
+
+	return true
+}
+
+// previousAccessPath returns the receiver token immediately before word when
+// the source scanner was able to build an access path. Completion often runs on
+// syntactically incomplete expressions, including bare dots before or after
+// existing member text, so callers must treat the receiver as optional instead
+// of calling Word.PrevAccessPath directly.
+func previousAccessPath(word sourcecode.Word) option.Option[sourcecode.Word] {
+	if !word.HasAccessPath() {
+		return option.None[sourcecode.Word]()
+	}
+
+	return option.Some(word.PrevAccessPath())
 }
 
 // importCompletionContext captures a completion request located in the module
@@ -164,6 +200,78 @@ func recoverDotTriggerAccessPath(
 	)
 
 	return sourcecode.NewWordBuilder(".", dotRange).WithAccessPath([]sourcecode.Word{symbolInPosition}).Build()
+}
+
+// completionSymbolInPosition returns the symbol prefix used for completion.
+// A cursor on a whitespace-only line should complete with an empty prefix inside
+// the current scope; falling back to SourceCode.SymbolInPosition there would
+// scan backward to a token on a previous line, such as the ")" in a method
+// signature, and filter every scope item out.
+func completionSymbolInPosition(doc *document.Document, cursorPosition symbols.Position, docModules *symbols_table.UnitModules) sourcecode.Word {
+	if doc.SourceCode.PositionIsPastLastLine(cursorPosition) {
+		return emptyCompletionWord(cursorPosition)
+	}
+
+	cursorIndex := cursorPosition.IndexIn(doc.SourceCode.Text)
+	if cursorIndex < 0 {
+		return emptyCompletionWord(cursorPosition)
+	}
+	if cursorIndex > len(doc.SourceCode.Text) {
+		cursorIndex = len(doc.SourceCode.Text)
+	}
+
+	lineStartIndex := strings.LastIndex(doc.SourceCode.Text[:cursorIndex], "\n") + 1
+	if strings.Trim(doc.SourceCode.Text[lineStartIndex:cursorIndex], " \t\r") == "" {
+		return emptyCompletionWord(cursorPosition)
+	}
+	if linePrefixEndsWithCompletionPunctuation(doc.SourceCode.Text[lineStartIndex:cursorIndex]) {
+		return emptyCompletionWord(cursorPosition)
+	}
+
+	symbolInPosition := doc.SourceCode.SymbolInPosition(
+		cursorPosition.RewindCharacter(),
+		docModules,
+	)
+	if symbolInPosition.Text() != "" && !symbolInPosition.HasAccessPath() && !isCompletionFilterText(symbolInPosition.Text()) {
+		return emptyCompletionWord(cursorPosition)
+	}
+
+	return symbolInPosition
+}
+
+// emptyCompletionWord builds an empty prefix at cursorPosition. Completion uses
+// it when the byte before the cursor is punctuation, such as an incomplete
+// parameter list's "(" or ",".
+func emptyCompletionWord(cursorPosition symbols.Position) sourcecode.Word {
+	return sourcecode.NewWordBuilder("", symbols.NewRange(cursorPosition.Line, cursorPosition.Character, cursorPosition.Line, cursorPosition.Character)).Build()
+}
+
+// isCompletionFilterText reports whether text can be used as a completion
+// prefix. It accepts both ordinary identifiers and explicit module paths so
+// `io::` stays on the module-member completion path, while punctuation from
+// incomplete declarations such as `(` and `,` is normalized to an empty prefix.
+func isCompletionFilterText(text string) bool {
+	return isModulePathCompletionSentence(text)
+}
+
+// linePrefixEndsWithCompletionPunctuation reports whether the cursor is after
+// punctuation that separates declaration or expression elements. SourceCode's
+// fallback scan can otherwise skip spaces and reuse an earlier identifier as the
+// current prefix, for example `fn void Thing.method(&self, |)` filtering by
+// "self" instead of completing with an empty prefix.
+func linePrefixEndsWithCompletionPunctuation(linePrefix string) bool {
+	for i := len(linePrefix) - 1; i >= 0; i-- {
+		switch linePrefix[i] {
+		case ' ', '\t', '\r':
+			continue
+		case '.', ':':
+			return false
+		default:
+			return !utils.IsAZ09_(rune(linePrefix[i]))
+		}
+	}
+
+	return false
 }
 
 // Checks if writing seems to be a chain of components (example: aStruct.aMember)
@@ -564,10 +672,10 @@ func (s *Search) buildScopedMethodCompletionsWithContext(
 				// incomplete expression collapses the parsed import/module range used
 				// for visibleModules. If the method is a public receiver method for the
 				// already-resolved type, keep it rather than returning no completion.
-				if fn.IsPrivate() {
+				if fn.IsPrivate() || fn.IsLocal() {
 					continue
 				}
-			} else if scopedModule.isForeignModule && fn.IsPrivate() {
+			} else if !visibleDeclaration(fn, scopedModule.currentModule) {
 				continue
 			}
 
@@ -629,14 +737,10 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	}
 
 	parentType := lexicalReceiver.Get()
-	methodLookupState := state
+	methodLookup := newMethodCompletionLookupContext(s, state, doc.URI, position)
 	if symbolInPosition.PrevAccessPath().Text() == "self" {
-		_, _, speculativeState := s.retryWithPlaceholder(doc, position, state)
-		if speculativeState != nil {
-			methodLookupState = speculativeState
-		}
+		methodLookup = s.selfMethodCompletionLookupContext(doc, position, state, parentType)
 	}
-	methodLookup := newMethodCompletionLookupContext(s, methodLookupState, doc.URI, position)
 	items := []protocol.CompletionItem{}
 
 	switch typedParent := parentType.(type) {
@@ -666,6 +770,39 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	}
 
 	return items
+}
+
+// selfMethodCompletionLookupContext builds the receiver-method lookup context
+// for lexical `self.` recovery. A speculative parse can restore module
+// visibility when a bare dot breaks a block-bodied method, but expression-bodied
+// methods may parse less completely after placeholder insertion and lose the
+// receiver-method index. In that case, keep the real project state so methods
+// already indexed from the user's source are still offered beside struct fields.
+func (s *Search) selfMethodCompletionLookupContext(
+	doc *document.Document,
+	position symbols.Position,
+	state *l.ProjectState,
+	parentType symbols.Indexable,
+) *methodCompletionLookupContext {
+	if _, _, speculativeState := s.retryWithPlaceholder(doc, position, state); speculativeState != nil && receiverMethodIndexHasMethods(speculativeState, parentType) {
+		return newMethodCompletionLookupContext(s, speculativeState, doc.URI, position)
+	}
+
+	return newMethodCompletionLookupContext(s, state, doc.URI, position)
+}
+
+// receiverMethodIndexHasMethods reports whether state can answer at least one
+// receiver-method query for parentType. It is used only to choose between real
+// and speculative lookup states; normal prefix and visibility filtering still
+// happens in buildScopedMethodCompletionsWithContext.
+func receiverMethodIndexHasMethods(state *l.ProjectState, parentType symbols.Indexable) bool {
+	for _, receiver := range methodReceiverQueryNames(parentType) {
+		if len(state.SearchReceiverMethods(receiver, "")) > 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 // buildImportCompletionItems returns module-only completions for an import
@@ -766,10 +903,7 @@ func (s *Search) BuildCompletionList(
 		return []protocol.CompletionItem{}
 	}
 
-	symbolInPosition := doc.SourceCode.SymbolInPosition(
-		ctx.Position.RewindCharacter(),
-		state.GetUnitModulesByDoc(doc.URI),
-	)
+	symbolInPosition := completionSymbolInPosition(doc, ctx.Position, state.GetUnitModulesByDoc(doc.URI))
 
 	symbolInPosition = recoverDotTriggerAccessPath(
 		symbolInPosition,
@@ -852,15 +986,14 @@ func (s *Search) BuildCompletionList(
 		initialItems := []protocol.CompletionItem{}
 		prevIndexableOption := option.None[symbols.Indexable]()
 		bareDotCompletion := symbolInPosition.IsSeparator() && symbolInPosition.Text() == "."
+		receiverBeforeSymbol := previousAccessPath(symbolInPosition)
+		receiverIsSelf := receiverBeforeSymbol.IsSome() && receiverBeforeSymbol.Get().Text() == "self"
 
-		if bareDotCompletion && (ctx.CompletionTrigger == "." || symbolInPosition.PrevAccessPath().Text() == "self") {
+		if bareDotCompletion && receiverBeforeSymbol.IsSome() && (ctx.CompletionTrigger == "." || receiverIsSelf) {
 			if lexicalReceiver := s.lexicalReceiverIndexableForBareAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
-				if symbolInPosition.PrevAccessPath().Text() == "self" {
-					_, _, speculativeState := s.retryWithPlaceholder(doc, ctx.Position, state)
-					if speculativeState != nil {
-						methodLookup = newMethodCompletionLookupContext(s, speculativeState, doc.URI, ctx.Position)
-					}
+				if receiverIsSelf {
+					methodLookup = s.selfMethodCompletionLookupContext(doc, ctx.Position, state, lexicalReceiver.Get())
 				}
 			}
 		}
@@ -871,13 +1004,14 @@ func (s *Search) BuildCompletionList(
 			// spend a long time proving that miss across imported modules. Try the
 			// cheap placeholder parse first; it usually restores the receiver scope.
 			placeholderDoc, placeholderSymbol, speculativeState := s.retryWithPlaceholder(doc, ctx.Position, state)
-			if placeholderDoc != nil && speculativeState != nil {
+			receiverBeforePlaceholder := previousAccessPath(placeholderSymbol)
+			if placeholderDoc != nil && speculativeState != nil && receiverBeforePlaceholder.IsSome() {
 				placeholderMethodLookup := newMethodCompletionLookupContext(s, speculativeState, doc.URI, ctx.Position)
 
 				searchParams = sp.BuildSearchBySymbolUnderCursor(
 					placeholderDoc,
 					*speculativeState.GetUnitModulesByDoc(doc.URI),
-					placeholderSymbol.PrevAccessPath().TextRange().End.RewindCharacter(),
+					receiverBeforePlaceholder.Get().TextRange().End.RewindCharacter(),
 				)
 				membersReadable, fromDistinct, initialItems, prevIndexableOption = s.findParentTypeWithCompletions(
 					false,
@@ -894,11 +1028,11 @@ func (s *Search) BuildCompletionList(
 			}
 		}
 
-		if prevIndexableOption.IsNone() {
+		if prevIndexableOption.IsNone() && receiverBeforeSymbol.IsSome() {
 			searchParams = sp.BuildSearchBySymbolUnderCursor(
 				doc,
 				*state.GetUnitModulesByDoc(doc.URI),
-				symbolInPosition.PrevAccessPath().TextRange().End.RewindCharacter(),
+				receiverBeforeSymbol.Get().TextRange().End.RewindCharacter(),
 			)
 
 			//	searchParams.scopeMode = AnyPosition
@@ -1012,6 +1146,17 @@ func (s *Search) BuildCompletionList(
 				items = append(items, s.BuildMethodCompletions(state, constant.GetFaultFQN(), filterMembers, symbolInPosition)...)
 			}
 
+		case *symbols.ConstDef:
+			constDef := prevIndexable.(*symbols.ConstDef)
+
+			if membersReadable && fromDistinct == NotFromDistinct {
+				for _, constant := range constDef.GetConstants() {
+					if !filterMembers || strings.HasPrefix(constant.GetName(), symbolInPosition.Text()) {
+						items = append(items, completionItemForIndexable(constant))
+					}
+				}
+			}
+
 		case *symbols.Enum:
 			enum := prevIndexable.(*symbols.Enum)
 
@@ -1086,7 +1231,10 @@ func (s *Search) BuildCompletionList(
 		completionState := state
 		completionDoc := doc
 		if moduleCompletionContext.modulePath.IsNone() {
-			if recoveredDoc, recoveredState := s.retryWithCompletedStatement(doc, ctx.Position, state); recoveredDoc != nil && recoveredState != nil {
+			if recoveredDoc, recoveredState := s.retryWithClosedFunctionBody(doc, ctx.Position, state); recoveredDoc != nil && recoveredState != nil {
+				completionDoc = recoveredDoc
+				completionState = recoveredState
+			} else if recoveredDoc, recoveredState := s.retryWithCompletedStatement(doc, ctx.Position, state); recoveredDoc != nil && recoveredState != nil {
 				completionDoc = recoveredDoc
 				completionState = recoveredState
 			}
@@ -1237,6 +1385,107 @@ func (s *Search) retryWithCompletedStatement(
 	}
 
 	return &placeholderDoc, speculativeState
+}
+
+// retryWithClosedFunctionBody builds a speculative parse for the common editing
+// state where the user has typed a function header and opening body brace, but
+// has not typed the closing brace yet. Tree-sitter cannot always surface that
+// function as a declaration, which means parameter locals disappear from empty
+// body completions. Inserting the missing brace after the cursor keeps all user
+// byte positions up to the cursor stable while letting normal scope lookup see
+// the transient function.
+func (s *Search) retryWithClosedFunctionBody(
+	doc *document.Document,
+	cursorPos symbols.Position,
+	state *l.ProjectState,
+) (*document.Document, *l.ProjectState) {
+	source := doc.SourceCode.Text
+	cursorOffset := cursorPos.IndexIn(source)
+	if cursorOffset < 0 || cursorOffset > len(source) {
+		return nil, nil
+	}
+
+	suffix, ok := missingFunctionBodyCloseSuffix(source, cursorOffset)
+	if !ok {
+		return nil, nil
+	}
+
+	placeholderDoc := document.NewDocument(doc.URI, source[:cursorOffset]+suffix+source[cursorOffset:])
+	parser := p.NewParser(s.logger)
+	speculativeState := state.BuildSpeculativeDocumentState(&placeholderDoc, &parser)
+	if containingModule := currentModuleAtPosition(doc.URI, cursorPos, speculativeState); containingModule.IsNone() {
+		return nil, nil
+	}
+
+	return &placeholderDoc, speculativeState
+}
+
+// missingFunctionBodyCloseSuffix returns the braces needed to close the
+// top-level function body that contains cursorOffset, but only when no matching
+// close exists later in the current source. Completed functions return false so
+// ordinary empty-body completion is left on the real document state.
+func missingFunctionBodyCloseSuffix(source string, cursorOffset int) (string, bool) {
+	fnStart, braceStart, ok := textualFunctionBodyStartBeforeCursor(source, cursorOffset)
+	if !ok || fnStart > braceStart {
+		return "", false
+	}
+
+	depth := 0
+	depthAtCursor := 0
+	for i := braceStart; i < len(source); i++ {
+		if i == cursorOffset {
+			depthAtCursor = depth
+		}
+
+		switch source[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return "", false
+			}
+		}
+	}
+	if cursorOffset == len(source) {
+		depthAtCursor = depth
+	}
+	if depthAtCursor <= 0 {
+		return "", false
+	}
+
+	return "\n" + strings.Repeat("}", depthAtCursor), true
+}
+
+// textualFunctionBodyStartBeforeCursor finds the nearest top-level `fn` header
+// before cursorOffset and the opening brace for its body. It intentionally uses
+// the same lightweight textual strategy as textualContainingFunctionRange so it
+// can operate when the syntax tree has already lost the function declaration.
+func textualFunctionBodyStartBeforeCursor(source string, cursorOffset int) (int, int, bool) {
+	if cursorOffset < 0 || cursorOffset > len(source) {
+		return 0, 0, false
+	}
+
+	beforeCursor := source[:cursorOffset]
+	fnStart := strings.LastIndex(beforeCursor, "\nfn ")
+	if fnStart >= 0 {
+		fnStart++
+	} else if strings.HasPrefix(beforeCursor, "fn ") {
+		fnStart = 0
+	} else {
+		return 0, 0, false
+	}
+
+	braceStartRelative := strings.Index(source[fnStart:], "{")
+	if braceStartRelative < 0 {
+		return 0, 0, false
+	}
+	braceStart := fnStart + braceStartRelative
+	if braceStart > cursorOffset {
+		return 0, 0, false
+	}
+
+	return fnStart, braceStart, true
 }
 
 // containingFunctionRange returns the smallest parsed function range enclosing

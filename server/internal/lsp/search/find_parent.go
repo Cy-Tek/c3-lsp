@@ -18,7 +18,7 @@ func canReadMembersOf(s symbols.Indexable) bool {
 	// Theoretically, a 'distinct' cannot have members, and in fact any type obtained
 	// from a distinct cannot have its members accessed, but, for consistency, we
 	// specify 'true' here to indicate that we're handling a type, not some instance.
-	case *symbols.Struct, *symbols.Bitstruct, *symbols.Enum, *symbols.Fault, *symbols.Distinct:
+	case *symbols.Struct, *symbols.Bitstruct, *symbols.Enum, *symbols.ConstDef, *symbols.Fault, *symbols.Distinct:
 		return true
 	case *symbols.Def:
 		// If Def resolves to a type, it can receive its members.
@@ -377,6 +377,28 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 				elm = result.Get()
 				symbolsHierarchy = append(symbolsHierarchy, elm)
 				state.Advance()
+			}
+
+		case *symbols.ConstDef:
+			constDef := elm.(*symbols.ConstDef)
+			searchingSymbol := state.GetNextSymbol()
+			foundMember := false
+
+			if membersReadable && fromDistinct == NotFromDistinct {
+				constants := constDef.GetConstants()
+				for i := 0; i < len(constants); i++ {
+					if constants[i].GetName() == searchingSymbol.Text() {
+						elm = constants[i]
+						symbolsHierarchy = append(symbolsHierarchy, elm)
+						state.Advance()
+						foundMember = true
+						break
+					}
+				}
+			}
+
+			if !foundMember {
+				return NewSearchResultEmpty(trackedModules)
 			}
 
 		case *symbols.Struct:

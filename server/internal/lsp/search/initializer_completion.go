@@ -216,6 +216,10 @@ func (s *Search) inferInitializerType(
 		}, true
 	}
 
+	if typeContext, ok := inferInitializerTypeFromReturn(doc, cursorPosition, openBraceOffset, state); ok {
+		return typeContext, true
+	}
+
 	if typeContext, ok := s.inferInitializerTypeFromCallArgument(doc, cursorPosition, openBraceOffset, state); ok {
 		return typeContext, true
 	}
@@ -246,6 +250,77 @@ func inferInitializerTypeFromAssignment(source string, openBraceOffset int) (str
 
 	typeExpr := strings.TrimSpace(leftHandSide[:varNameStart])
 	return firstTypeName(typeExpr)
+}
+
+// inferInitializerTypeFromReturn uses the containing function's declared return
+// type for a return initializer such as `return { .field = value }`.
+func inferInitializerTypeFromReturn(
+	doc *document.Document,
+	cursorPosition symbols.Position,
+	openBraceOffset int,
+	state *l.ProjectState,
+) (initializerTypeContext, bool) {
+	if !initializerStartsReturnExpression(doc.SourceCode.Text, openBraceOffset) {
+		return initializerTypeContext{}, false
+	}
+
+	unitModules := state.GetUnitModulesByDoc(doc.URI)
+	if unitModules == nil {
+		return initializerTypeContext{}, false
+	}
+
+	functionRange, hasFunctionRange := containingFunctionRange(doc, doc.URI, cursorPosition, state)
+	for _, module := range unitModules.Modules() {
+		for _, function := range module.ChildrenFunctions {
+			if function.GetDocumentURI() != doc.URI {
+				continue
+			}
+			if !function.GetDocumentRange().HasPosition(cursorPosition) &&
+				(!hasFunctionRange || !functionRange.HasPosition(function.GetDocumentRange().Start)) {
+				continue
+			}
+
+			returnType := function.GetReturnType()
+			if returnType == nil || returnType.GetName() == "" {
+				return initializerTypeContext{}, false
+			}
+
+			typeModule := option.None[string]()
+			if returnType.GetModule() != "" {
+				typeModule = option.Some(returnType.GetModule())
+			}
+
+			return initializerTypeContext{
+				typeName:   returnType.GetName(),
+				typeModule: typeModule,
+				position:   cursorPosition,
+			}, true
+		}
+	}
+
+	return initializerTypeContext{}, false
+}
+
+// initializerStartsReturnExpression reports whether the initializer opening
+// brace is the first token after a return keyword in the current statement.
+func initializerStartsReturnExpression(source string, openBraceOffset int) bool {
+	i := skipSpaceBackward(source, openBraceOffset-1)
+	if i < 0 {
+		return false
+	}
+
+	returnStart, ok := trailingIdentifierStart(source, i)
+	if !ok || source[returnStart:i+1] != "return" {
+		return false
+	}
+
+	beforeReturn := returnStart - 1
+	if beforeReturn >= 0 && isIdentChar(source[beforeReturn]) {
+		return false
+	}
+
+	statementStart := statementStartBefore(source, returnStart)
+	return strings.TrimSpace(source[statementStart:returnStart]) == ""
 }
 
 // inferInitializerTypeFromCallArgument finds the enclosing function call and

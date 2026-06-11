@@ -54,6 +54,10 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 		return option.None[symbols.Indexable]()
 	}
 
+	if moduleDeclaration := moduleDeclarationAtPosition(docId, position, state); moduleDeclaration.IsSome() {
+		return moduleDeclaration
+	}
+
 	if initializerMember := self.findInitializerMemberDeclaration(doc, position, state); initializerMember.IsSome() {
 		return initializerMember
 	}
@@ -63,6 +67,12 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 		*state.GetUnitModulesByDoc(doc.URI),
 		position,
 	)
+	if moduleReference := modulePathReferenceAtPosition(searchParams, position, state); moduleReference.IsSome() {
+		return moduleReference
+	}
+	if moduleReference := moduleTokenReferenceAtPosition(searchParams, position, doc.SourceCode.Text, state); moduleReference.IsSome() {
+		return moduleReference
+	}
 
 	searchResult := self.findClosestSymbolDeclaration(searchParams, state, FindDebugger{enabled: self.debugEnabled, depth: 0})
 	if searchResult.result.IsSome() {
@@ -123,6 +133,7 @@ func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParam
 // - SearchParams in global symbols in workspace
 func (self Search) findClosestSymbolDeclaration(searchParams search_params.SearchParams, state *l.ProjectState, debugger FindDebugger) SearchResult {
 	searchResult := NewSearchResult(searchParams.TrackTraversedModules())
+	currentModule := currentModuleForSearchParams(searchParams, state)
 	if c3.IsLanguageKeyword(searchParams.Symbol()) {
 		self.debug("Ignore because C3 keyword", debugger)
 		return NewSearchResultEmpty(searchParams.TrackTraversedModules())
@@ -247,6 +258,9 @@ func (self Search) findClosestSymbolDeclaration(searchParams search_params.Searc
 			)
 
 			if identifier != nil {
+				if !visibleDeclaration(identifier, currentModule) {
+					continue
+				}
 				searchResult.Set(identifier)
 				return searchResult
 			}
@@ -290,15 +304,19 @@ func (self Search) findClosestSymbolDeclaration(searchParams search_params.Searc
 					}
 
 					module := mod.Imports[i]
-					sp := search_params.NewSearchParamsBuilder().
+					builder := search_params.NewSearchParamsBuilder().
 						WithSymbolWord(searchParams.SymbolW()).
 						LimitedToModulePath(symbols.NewModulePathFromString(module)).
 						WithTrackedModules(trackedModules).
-						WithScopeMode(search_params.InModuleRoot). // Document this
-						Build()
+						WithScopeMode(search_params.InModuleRoot) // Document this
+					docIdOption := searchParams.DocId()
+					if docIdOption.IsSome() {
+						builder.WithDocId(docIdOption.Get())
+					}
+					sp := builder.Build()
 
 					self.debug(fmt.Sprintf("findClosestSymbolDeclaration: search in imported module \"%s\": %s", module, searchParams.Symbol()), debugger)
-					symbol := self.findSymbolDeclarationInModule(sp, symbols.NewModulePathFromString(module), state, debugger.goIn())
+					symbol := self.strictFindSymbolDeclarationInModule(sp, symbols.NewModulePathFromString(module), state, debugger.goIn())
 					if symbol.IsSome() {
 						return symbol
 					}
@@ -387,6 +405,7 @@ func (l *Search) findSymbolDeclarationInModule(searchParams search_params.Search
 
 func (l *Search) strictFindSymbolDeclarationInModule(searchParams search_params.SearchParams, moduleToSearch symbols.ModulePath, projState *project_state.ProjectState, debugger FindDebugger) SearchResult {
 	searchResult := NewSearchResult(searchParams.TrackTraversedModules())
+	currentModule := currentModuleForSearchParams(searchParams, projState)
 	results := []struct {
 		identifier symbols.Indexable
 		score      int
@@ -407,6 +426,9 @@ func (l *Search) strictFindSymbolDeclarationInModule(searchParams search_params.
 			)
 
 			if identifier != nil {
+				if !visibleDeclaration(identifier, currentModule) {
+					continue
+				}
 				score := 2
 				if moduleToSearch.GetName() == scope.GetModule().GetName() {
 					score = 100

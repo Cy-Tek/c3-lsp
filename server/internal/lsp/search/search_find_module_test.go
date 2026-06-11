@@ -121,6 +121,90 @@ func TestProjectState_FindHoverInformation_resolves_current_submodule_path_witho
 	}, hover.Get().Contents)
 }
 
+func TestFindSymbolDeclarationInWorkspace_importPublicOverridesPrivateSymbols(t *testing.T) {
+	search := NewSearchWithoutLog()
+
+	t.Run("normal import does not expose private function", func(t *testing.T) {
+		state := NewTestState()
+		state.registerDoc("a.c3", `module a;
+fn void a_function() @private {}`)
+		source, position := parseBodyWithCursor(`module c;
+import a;
+
+fn void main()
+{
+	a::a_fun|||ction();
+}`)
+		state.registerDoc("c.c3", source)
+
+		symbolOption := search.FindSymbolDeclarationInWorkspace("c.c3", position, &state.state)
+
+		assert.True(t, symbolOption.IsNone(), "private symbol from a normal import should be hidden")
+	})
+
+	t.Run("public import exposes private function", func(t *testing.T) {
+		state := NewTestState()
+		state.registerDoc("b.c3", `module b;
+fn void b_function() @private {}`)
+		source, position := parseBodyWithCursor(`module c;
+import b @public;
+
+fn void main()
+{
+	b::b_fun|||ction();
+}`)
+		state.registerDoc("c.c3", source)
+
+		symbolOption := search.FindSymbolDeclarationInWorkspace("c.c3", position, &state.state)
+
+		require.True(t, symbolOption.IsSome(), "private symbol should be visible through import @public")
+		assert.Equal(t, "b_function", symbolOption.Get().GetName())
+		assert.Equal(t, "b", symbolOption.Get().GetModuleString())
+	})
+
+	t.Run("public import does not expose local function", func(t *testing.T) {
+		state := NewTestState()
+		state.registerDoc("b.c3", `module b;
+fn void local_function() @local {}`)
+		source, position := parseBodyWithCursor(`module c;
+import b @public;
+
+fn void main()
+{
+	b::local_fun|||ction();
+}`)
+		state.registerDoc("c.c3", source)
+
+		symbolOption := search.FindSymbolDeclarationInWorkspace("c.c3", position, &state.state)
+
+		assert.True(t, symbolOption.IsNone(), "import @public must not expose @local declarations")
+	})
+}
+
+func TestFindSymbolDeclarationInWorkspace_sameNamePrivateGlobalDoesNotShadowImportedModule(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("logger.c3", `module logger;
+struct Logger {}
+Logger logger @private;
+fn void log(String message) @public {}`)
+	source, position := parseBodyWithCursor(`module app;
+import logger;
+
+fn void main()
+{
+	logger|||::log("hi");
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome())
+	module, ok := symbolOption.Get().(*idx.Module)
+	require.True(t, ok, "expected module resolution, got %T", symbolOption.Get())
+	assert.Equal(t, "logger", module.GetName())
+}
+
 func TestProjectState_findClosestSymbolDeclaration_in_same_or_submodules(t *testing.T) {
 	search := NewSearchWithoutLog()
 

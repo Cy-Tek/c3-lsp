@@ -38,6 +38,11 @@ type scopedCompletionModule struct {
 	// moduleOnly marks submodules that should be offered only as module path
 	// completions, not as sources of top-level symbols or receiver methods.
 	moduleOnly bool
+
+	// currentModule is the exact parsed module declaration fragment containing
+	// the completion cursor. It may have the same logical module name as module
+	// while still being a different fragment, which matters for @local.
+	currentModule *symbols.Module
 }
 
 // modulePathMatchesSuffix reports whether importedModule can be addressed by
@@ -184,10 +189,15 @@ func (s *Search) findModulesInCompletionScope(params FindSymbolsParams, state *p
 			module:          module,
 			isForeignModule: currentModule == nil || module.GetModuleString() != currentModule.GetModuleString(),
 			moduleOnly:      moduleOnly[module.GetModuleString()],
+			currentModule:   currentModule,
 		})
 	}
 
 	return scopedModules
+}
+
+func declarationVisibleFromCompletionScope(symbol symbols.Indexable, scopedModule scopedCompletionModule) bool {
+	return visibleDeclaration(symbol, scopedModule.currentModule)
 }
 
 // Returns all symbols in scope.
@@ -199,6 +209,7 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 		module := scopedModule.module
 		isForeignModule := scopedModule.isForeignModule
 		isCurrentDocumentModule := module.GetDocumentURI() == params.docId
+		hideForeignValuesInBareScope := params.scopedToModulePath.IsNone() && isForeignModule && !params.includeReceiverMethods
 
 		// Only include Module itself, when text is not already prepended with same module name
 		isAlreadyPrepended := params.scopedToModulePath.IsNone() ||
@@ -213,13 +224,16 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 		}
 
 		for _, variable := range module.Variables {
-			if isForeignModule && variable.IsPrivate() {
+			if hideForeignValuesInBareScope {
+				continue
+			}
+			if !declarationVisibleFromCompletionScope(variable, scopedModule) {
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, variable)
 		}
 		for _, enum := range module.Enums {
-			if isForeignModule && enum.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(enum, scopedModule) {
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, enum)
@@ -233,32 +247,38 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 				}
 			}
 		}
+		for _, constDef := range module.ConstDefs {
+			if !declarationVisibleFromCompletionScope(constDef, scopedModule) {
+				continue
+			}
+			symbolsCollection = append(symbolsCollection, constDef)
+		}
 		for _, strukt := range module.Structs {
-			if isForeignModule && strukt.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(strukt, scopedModule) {
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, strukt)
 		}
 		for _, bitstruct := range module.Bitstructs {
-			if isForeignModule && bitstruct.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(bitstruct, scopedModule) {
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, bitstruct)
 		}
 		for _, def := range module.Defs {
-			if isForeignModule && def.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(def, scopedModule) {
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, def)
 		}
 		for _, distinct := range module.Distincts {
-			if isForeignModule && distinct.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(distinct, scopedModule) {
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, distinct)
 		}
 		for _, fault := range module.Faults {
-			if isForeignModule && fault.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(fault, scopedModule) {
 				continue
 			}
 			if fault.GetName() != "" {
@@ -267,14 +287,14 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			// Current C3 faultdefs are anonymous containers around module-level
 			// constants. Surface the constants directly, including after explicit
 			// module paths, and keep the anonymous grouping node internal.
-			if params.scopedToModulePath.IsNone() || fault.GetName() == "" {
+			if !hideForeignValuesInBareScope && (params.scopedToModulePath.IsNone() || fault.GetName() == "") {
 				for _, constant := range fault.GetConstants() {
 					symbolsCollection = append(symbolsCollection, constant)
 				}
 			}
 		}
 		for _, interfaces := range module.Interfaces {
-			if isForeignModule && interfaces.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(interfaces, scopedModule) {
 				continue
 			}
 			symbolsCollection = append(symbolsCollection, interfaces)
@@ -282,10 +302,10 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 
 		for _, function := range module.ChildrenFunctions {
 			includeFunctionCompletion := params.includeReceiverMethods || function.FunctionType() != symbols.Method
-			if isForeignModule && function.IsPrivate() {
+			if !declarationVisibleFromCompletionScope(function, scopedModule) {
 				continue
 			}
-			if includeFunctionCompletion {
+			if includeFunctionCompletion && !hideForeignValuesInBareScope {
 				symbolsCollection = append(symbolsCollection, function)
 			}
 

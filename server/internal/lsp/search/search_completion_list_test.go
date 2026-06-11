@@ -12,6 +12,7 @@ import (
 	"github.com/pherrymason/c3-lsp/internal/lsp/stdlib"
 	"github.com/pherrymason/c3-lsp/pkg/cast"
 	"github.com/pherrymason/c3-lsp/pkg/document"
+	"github.com/pherrymason/c3-lsp/pkg/document/sourcecode"
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
@@ -249,6 +250,91 @@ fn void? render()
 	assert.Contains(t, labels, "Renderer.set_draw_color")
 }
 
+func TestBuildCompletionList_bareDotWithoutResolvableAccessPathDoesNotPanic(t *testing.T) {
+	tests := []struct {
+		name   string
+		source string
+	}{
+		{
+			name: "unresolved receiver",
+			source: `module app;
+
+fn void log()
+{
+	unknown.|||
+}`,
+		},
+		{
+			name: "naked dot",
+			source: `module app;
+
+fn void log()
+{
+	.|||
+}`,
+		},
+		{
+			name: "triggered dot before existing member text",
+			source: `module app;
+
+struct Logger {}
+Logger logger;
+
+fn void warn(String message, args...) @public => logger.|||warn(message, args);`,
+		},
+		{
+			name: "triggered before dot with existing member text",
+			source: `module app;
+
+fn void warn(String message, args...) @public => unknown|||.warn(message, args);`,
+		},
+		{
+			name: "triggered after unresolved dot with existing member text",
+			source: `module app;
+
+fn void warn(String message, args...) @public => unknown.|||warn(message, args);`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			source, position := parseBodyWithCursor(tt.source)
+			state := NewTestState()
+			search := NewSearchWithoutLog()
+			state.registerDoc("app.c3", source)
+
+			require.NotPanics(t, func() {
+				_ = search.BuildCompletionList(
+					context.CursorContext{
+						Position:          position,
+						DocURI:            "app.c3",
+						CompletionTrigger: ".",
+					},
+					&state.state,
+				)
+			})
+		})
+	}
+}
+
+func TestPreviousAccessPath(t *testing.T) {
+	bareDot := sourcecode.NewWord(".", symbols.NewRange(0, 0, 0, 1))
+
+	require.NotPanics(t, func() {
+		result := previousAccessPath(bareDot)
+		assert.True(t, result.IsNone())
+	})
+
+	receiver := sourcecode.NewWord("logger", symbols.NewRange(0, 0, 0, 6))
+	dotted := sourcecode.NewWordBuilder(".", symbols.NewRange(0, 6, 0, 7)).
+		WithAccessPath([]sourcecode.Word{receiver}).
+		Build()
+
+	result := previousAccessPath(dotted)
+	require.True(t, result.IsSome())
+	assert.Equal(t, "logger", result.Get().Text())
+}
+
 func TestBuildCompletionList_bare_dot_method_self_suggests_members_and_methods(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -337,6 +423,35 @@ fn void Game.destroy(&self) {
 		"Game.render",
 		"Game.destroy",
 	)
+}
+
+func TestBuildCompletionList_bare_dot_method_self_in_short_function_suggests_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module app;
+
+struct Logger {
+	int allocator;
+	int messages;
+}
+
+fn void Logger.log(&self, String message, args...) => self.log_internal(message, args);
+fn void Logger.log_internal(&self, String message, args...) {}
+
+fn void Logger.warn(&self, String message, args...) => self.|||
+`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "allocator", "messages", "Logger.log", "Logger.log_internal", "Logger.warn")
 }
 
 func TestContainingFunctionRange_falls_back_to_text_for_bare_dot_after_control_flow_parse_collapse(t *testing.T) {
@@ -1968,6 +2083,108 @@ fn void main()
 	})
 }
 
+func TestBuildCompletionList_constdef_type_and_member_completion(t *testing.T) {
+	buildCompletion := func(t *testing.T, input string) []protocol.CompletionItem {
+		t.Helper()
+
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc(
+			"sdl.c3i",
+			`module sdl;
+
+constdef EventType : int
+{
+	FIRSTEVENT = 0,
+	QUIT = 256,
+	KEYDOWN = 768,
+}`,
+		)
+		cursorlessBody, position := parseBodyWithCursor(`module app;
+import sdl;
+
+fn void main()
+{
+	` + input + `
+}`)
+		state.registerDoc("app.c3", cursorlessBody)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+	}
+
+	t.Run("imported constdef type is visible in bare completion", func(t *testing.T) {
+		completionList := buildCompletion(t, `EventT|||`)
+
+		assertCompletionKind(t, completionList, "EventType", protocol.CompletionItemKindEnum)
+		assertCompletionLabelMissing(t, completionList, "QUIT")
+	})
+
+	t.Run("imported constdef members are visible through dot completion", func(t *testing.T) {
+		completionList := buildCompletion(t, `EventType.|||`)
+
+		assertCompletionLabels(t, completionList, "FIRSTEVENT", "QUIT", "KEYDOWN")
+		assertCompletionKind(t, completionList, "QUIT", protocol.CompletionItemKindEnumMember)
+	})
+
+	t.Run("imported constdef members filter through dot prefix", func(t *testing.T) {
+		completionList := buildCompletion(t, `EventType.Q|||`)
+
+		assertCompletionLabels(t, completionList, "QUIT")
+		assertCompletionLabelMissing(t, completionList, "KEYDOWN")
+	})
+
+	t.Run("module path constdef type and member completion", func(t *testing.T) {
+		completionList := buildCompletion(t, `sdl::EventT|||`)
+
+		assertCompletionKind(t, completionList, "EventType", protocol.CompletionItemKindEnum)
+
+		completionList = buildCompletion(t, `sdl::EventType.Q|||`)
+
+		assertCompletionLabels(t, completionList, "QUIT")
+		assertCompletionKind(t, completionList, "QUIT", protocol.CompletionItemKindEnumMember)
+	})
+
+	t.Run("implicit child module constdef members are visible through dot completion", func(t *testing.T) {
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc(
+			"ansi.c3",
+			`module std::core::string::ansi;
+
+constdef Ansi : inline String
+{
+	RESET = "\e[0m",
+	RED = "\e[31m",
+}`,
+		)
+		cursorlessBody, position := parseBodyWithCursor(`module app;
+import std::core::string;
+
+fn void main()
+{
+	Ansi.|||
+}`)
+		state.registerDoc("app.c3", cursorlessBody)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+
+		assertCompletionLabels(t, completionList, "RESET", "RED")
+		assertCompletionKind(t, completionList, "RESET", protocol.CompletionItemKindEnumMember)
+	})
+}
+
 func TestBuildCompletionList_modules(t *testing.T) {
 	//parser := createParser()
 	//language := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
@@ -3442,6 +3659,106 @@ func TestBuildCompletionList_self_alias_generic_field_dot_trigger_suggests_conta
 	assert.NotContains(t, labels, "DayList", "expected member completion without unrelated scope fallback, got: %v", completionList)
 }
 
+func TestBuildCompletionList_emptyPrefixInsideMethodBodySuggestsScopeSymbols(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+import std::collections::list;
+
+struct Logger {
+	List{String} messages;
+}
+
+fn void Logger.log(&self, String message, args...) {
+	|||
+}`))
+
+	assertCompletionLabels(t, completionList, "self", "message", "args")
+	assertCompletionKind(t, completionList, "self", protocol.CompletionItemKindVariable)
+	assertCompletionKind(t, completionList, "message", protocol.CompletionItemKindVariable)
+	assertCompletionKind(t, completionList, "args", protocol.CompletionItemKindVariable)
+}
+
+func TestBuildCompletionList_emptyPrefixInsideUnclosedMethodBodySuggestsParameters(t *testing.T) {
+	t.Run("at end of file", func(t *testing.T) {
+		completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+import std::collections::list;
+
+struct Logger {
+	List{String} messages;
+}
+
+fn void Logger.log(&self, String message, args...) {
+	|||`))
+
+		assertCompletionLabels(t, completionList, "self", "message", "args")
+		assertCompletionKind(t, completionList, "self", protocol.CompletionItemKindVariable)
+		assertCompletionKind(t, completionList, "message", protocol.CompletionItemKindVariable)
+		assertCompletionKind(t, completionList, "args", protocol.CompletionItemKindVariable)
+	})
+
+	t.Run("before following declaration", func(t *testing.T) {
+		completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+import std::collections::list;
+
+struct Logger {
+	List{String} messages;
+}
+
+fn void init_logger() {
+}
+
+fn void Logger.debug(&self, String message, args...) {
+	|||
+
+fn void Logger.log(&self, String message, args...) {
+}`))
+
+		assertCompletionLabels(t, completionList, "self", "message", "args")
+		assertCompletionKind(t, completionList, "self", protocol.CompletionItemKindVariable)
+		assertCompletionKind(t, completionList, "message", protocol.CompletionItemKindVariable)
+		assertCompletionKind(t, completionList, "args", protocol.CompletionItemKindVariable)
+	})
+}
+
+func TestBuildCompletionList_incompleteMethodDeclarationSuggestsTypes(t *testing.T) {
+	preamble := `module app;
+
+typedef String = inline char[];
+
+struct Logger {
+	String message;
+}
+
+fn void init_logger() {
+}
+
+`
+	postamble := `
+
+fn void Logger.log(&self, String message, args...) {
+}`
+
+	t.Run("method receiver type prefix", func(t *testing.T) {
+		completionList := filterOutKeywordSuggestions(CompleteAtCursor(preamble + `fn void Log|||` + postamble))
+
+		assertCompletionLabels(t, completionList, "Logger")
+		assertCompletionKind(t, completionList, "Logger", protocol.CompletionItemKindStruct)
+	})
+
+	t.Run("empty parameter list", func(t *testing.T) {
+		completionList := filterOutKeywordSuggestions(CompleteAtCursor(preamble + `fn void Logger.log(|||` + postamble))
+
+		assertCompletionLabels(t, completionList, "Logger", "String")
+		assertCompletionKind(t, completionList, "Logger", protocol.CompletionItemKindStruct)
+	})
+
+	t.Run("empty parameter after comma", func(t *testing.T) {
+		completionList := filterOutKeywordSuggestions(CompleteAtCursor(preamble + `fn void Logger.log(&self, |||` + postamble))
+
+		assertCompletionLabels(t, completionList, "Logger", "String")
+		assertCompletionKind(t, completionList, "Logger", protocol.CompletionItemKindStruct)
+	})
+}
+
 func TestBuildCompletionList_self_generic_field_dot_trigger_suggests_container_methods(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -3806,6 +4123,72 @@ func TestBuildCompletionList_stdlib_generic_struct_field_methods_from_cache(t *t
 
 	t.Run("source build", assertListMethodCompletions)
 	t.Run("cache load", assertListMethodCompletions)
+}
+
+func TestBuildCompletionList_stdlib_builtinReceiverMethodsFromDeclarationSurface(t *testing.T) {
+	version := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
+	cacheFile, err := stdlib.GetStdlibCacheFile(version)
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(cacheFile))
+	t.Cleanup(func() { _ = os.Remove(cacheFile) })
+
+	assertBuiltinMethodCompletions := func(t *testing.T) {
+		t.Helper()
+
+		state := NewTestState()
+		state.state.SetLanguageVersion(version, "/Users/cy-tek/libs/c3/lib")
+		search := NewSearchWithoutLog()
+
+		source, position := parseBodyWithCursor(`module app;
+import std::core::string;
+
+fn void test(String message, DString d)
+{
+	message.|||
+}`)
+		state.registerDoc("app.c3", source)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "app.c3",
+				CompletionTrigger: ".",
+			},
+			&state.state,
+		))
+		labels := completionLabelsByKind(completionList)
+
+		assert.Contains(t, labels, "String.starts_with", "expected full String methods, got: %v", completionList)
+		assert.Contains(t, labels, "String.split", "expected full String methods, got: %v", completionList)
+		assert.Contains(t, labels, "String.to_int", "expected full String methods, got: %v", completionList)
+		assert.Contains(t, labels, "String.escape", "expected existing sibling-file String methods, got: %v", completionList)
+
+		source, position = parseBodyWithCursor(`module app;
+import std::core::string;
+
+fn void test(String message, DString d)
+{
+	d.|||
+}`)
+		state.registerDoc("app.c3", source)
+
+		completionList = filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "app.c3",
+				CompletionTrigger: ".",
+			},
+			&state.state,
+		))
+		labels = completionLabelsByKind(completionList)
+
+		assert.Contains(t, labels, "DString.concat", "expected full DString methods, got: %v", completionList)
+		assert.Contains(t, labels, "DString.append", "expected full DString methods, got: %v", completionList)
+		assert.Contains(t, labels, "DString.reserve", "expected full DString methods, got: %v", completionList)
+	}
+
+	t.Run("source build", assertBuiltinMethodCompletions)
+	t.Run("cache load", assertBuiltinMethodCompletions)
 }
 
 func TestBuildCompletionList_cross_module_functions_with_module_path(t *testing.T) {
@@ -4679,6 +5062,103 @@ func TestBuildCompletionList_stdlib_import_with_module_path_from_source_and_cach
 	t.Run("cache load", assertStdIOCompletions)
 }
 
+func TestBuildCompletionList_imported_value_symbols_require_module_path(t *testing.T) {
+	buildSDLCompletion := func(t *testing.T, appBody string) map[string][]protocol.CompletionItemKind {
+		t.Helper()
+
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc(
+			"sdl.c3",
+			`module sdl;
+
+			struct Window {}
+			enum WindowFlags : int {
+				BORDERLESS,
+			}
+
+			const int WINDOWPOS_CENTERED_MASK = 0;
+			int global_window_count;
+
+			fn void quit() {}
+			fn Window* createRenderer(Window* window, int index, uint flags) {}`,
+		)
+
+		cursorlessBody, position := parseBodyWithCursor(`module app;
+			import sdl;
+
+			fn void main() {
+				` + appBody + `
+			}`)
+		state.registerDoc("app.c3", cursorlessBody)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+
+		return completionLabelsByKind(completionList)
+	}
+
+	t.Run("bare scope keeps imported types but hides imported values", func(t *testing.T) {
+		labels := buildSDLCompletion(t, `Win|||`)
+
+		assert.Contains(t, labels["Window"], protocol.CompletionItemKindStruct)
+		assert.Contains(t, labels["WindowFlags"], protocol.CompletionItemKindEnum)
+		assert.NotContains(t, labels, "WINDOWPOS_CENTERED_MASK")
+	})
+
+	t.Run("bare scope hides imported functions", func(t *testing.T) {
+		labels := buildSDLCompletion(t, `cre|||`)
+
+		assert.NotContains(t, labels, "createRenderer")
+	})
+
+	t.Run("bare scope hides imported globals", func(t *testing.T) {
+		labels := buildSDLCompletion(t, `global|||`)
+
+		assert.NotContains(t, labels, "global_window_count")
+	})
+
+	t.Run("module path includes imported functions and globals", func(t *testing.T) {
+		labels := buildSDLCompletion(t, `sdl::cre|||`)
+
+		assert.Contains(t, labels["createRenderer"], protocol.CompletionItemKindFunction)
+
+		labels = buildSDLCompletion(t, `sdl::WIND|||`)
+
+		assert.Contains(t, labels["WINDOWPOS_CENTERED_MASK"], protocol.CompletionItemKindConstant)
+	})
+
+	t.Run("same module keeps values visible in bare scope", func(t *testing.T) {
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		cursorlessBody, position := parseBodyWithCursor(`module sdl;
+
+			const int WINDOWPOS_CENTERED_MASK = 0;
+			fn void createRenderer() {}
+
+			fn void main() {
+				cre|||
+			}`)
+		state.registerDoc("sdl.c3", cursorlessBody)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "sdl.c3",
+			},
+			&state.state,
+		))
+		labels := completionLabelsByKind(completionList)
+
+		assert.Contains(t, labels["createRenderer"], protocol.CompletionItemKindFunction)
+	})
+}
+
 func TestBuildCompletionList_cross_module_private_filtered(t *testing.T) {
 	// @private symbols from imported modules should NOT appear in completions.
 	state := NewTestState()
@@ -4694,19 +5174,18 @@ func TestBuildCompletionList_cross_module_private_filtered(t *testing.T) {
 			return (ulong)1 << n;
 		}`)
 
-	state.registerDoc(
-		"app.c3",
-		`module app;
+	cursorlessBody, position := parseBodyWithCursor(`module app;
 		import utils;
 
 		fn void test() {
-			utils::
+			utils::|||
 		}`)
+	state.registerDoc("app.c3", cursorlessBody)
 
 	search := NewSearchWithoutLog()
 	completionList := search.BuildCompletionList(
 		context.CursorContext{
-			Position: buildPosition(5, 9),
+			Position: position,
 			DocURI:   "app.c3",
 		},
 		&state.state)
@@ -4725,6 +5204,120 @@ func TestBuildCompletionList_cross_module_private_filtered(t *testing.T) {
 	}
 	assert.True(t, foundPublic, "Expected 'public_fn' in completion list")
 	assert.False(t, foundPrivate, "Expected @private 'helper' to NOT appear in completion list from another module")
+}
+
+func TestBuildCompletionList_importPublicExposesPrivateButNotLocalSymbols(t *testing.T) {
+	buildCompletion := func(t *testing.T, importLine string) []protocol.CompletionItem {
+		t.Helper()
+
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc("b.c3", `module b;
+fn void public_function() {}
+fn void private_function() @private {}
+fn void local_function() @local {}`)
+		source, position := parseBodyWithCursor(`module c;
+` + importLine + `
+
+fn void main()
+{
+	b::|||
+}`)
+		state.registerDoc("c.c3", source)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "c.c3",
+			},
+			&state.state,
+		))
+	}
+
+	t.Run("normal import hides private and local symbols", func(t *testing.T) {
+		completionList := buildCompletion(t, "import b;")
+
+		assertCompletionLabels(t, completionList, "public_function")
+		assertCompletionLabelMissing(t, completionList, "private_function")
+		assertCompletionLabelMissing(t, completionList, "local_function")
+	})
+
+	t.Run("public import exposes private but still hides local symbols", func(t *testing.T) {
+		completionList := buildCompletion(t, "import b @public;")
+
+		assertCompletionLabels(t, completionList, "public_function", "private_function")
+		assertCompletionLabelMissing(t, completionList, "local_function")
+	})
+}
+
+func TestBuildCompletionList_sameNamePrivateGlobalDoesNotLeakMembersOutsideModule(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("logger.c3", `module logger;
+struct Logger {
+	int allocator_field;
+	int messages;
+}
+Logger logger @private;
+fn void log(String message) @public {}`)
+	source, position := parseBodyWithCursor(`module app;
+import logger;
+
+fn void main()
+{
+	logger.|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assert.Empty(t, completionList, "private same-name global must not expose struct members through member completion")
+}
+
+func TestBuildCompletionList_modulePrivateAppliesToChildDeclarationsUnlessPublic(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc(
+		"logger.c3",
+		`module ge2d::logger @private;
+
+		enum Severity { LOG, WARN, ERR }
+		struct Logger {}
+		Logger logger;
+		fn void init_logger() {}
+		fn void log(String message, args...) @public {}
+		fn void warn(String message, args...) @public {}
+		fn void err(String message, args...) @public {}`)
+
+	appSource, position := parseBodyWithCursor(`module ge2d;
+	import ge2d::logger;
+
+	fn void setup()
+	{
+		logger::|||
+	}`)
+	state.registerDoc("game.c3", appSource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "game.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "log", "warn", "err")
+	assertCompletionLabelMissing(t, completionList, "Logger")
+	assertCompletionLabelMissing(t, completionList, "Severity")
+	assertCompletionLabelMissing(t, completionList, "logger")
+	assertCompletionLabelMissing(t, completionList, "init_logger")
 }
 
 func TestBuildCompletionList_same_module_private_visible(t *testing.T) {
@@ -4768,6 +5361,168 @@ func TestBuildCompletionList_same_module_private_visible(t *testing.T) {
 	}
 	assert.True(t, foundPublic, "Expected 'public_fn' in completion list within same module")
 	assert.True(t, foundPrivate, "Expected @private 'helper' to appear in completion list within same module")
+}
+
+func TestBuildCompletionList_localSymbols_visibleOnlyInDeclaringModuleFragment(t *testing.T) {
+	buildCompletion := func(t *testing.T, appSource string, docId string) []protocol.CompletionItem {
+		t.Helper()
+
+		cursorlessBody, position := parseBodyWithCursor(appSource)
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc(docId, cursorlessBody)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   docId,
+			},
+			&state.state,
+		))
+	}
+
+	t.Run("different module declaration in same file hides locals", func(t *testing.T) {
+		completionList := buildCompletion(t, `module ge2d;
+struct Thing {}
+int local_global @local;
+int public_global;
+fn void local_function() @local {}
+fn void public_function() {}
+fn void Thing.local_method(&self) @local {}
+fn void Thing.public_method(&self) {}
+
+module app;
+import ge2d;
+
+fn void main()
+{
+	ge2d::local_|||
+}`, "game.c3")
+
+		assertCompletionLabelMissing(t, completionList, "local_global")
+		assertCompletionLabelMissing(t, completionList, "local_function")
+
+		completionList = buildCompletion(t, `module ge2d;
+struct Thing {}
+int local_global @local;
+fn void local_function() @local {}
+fn void Thing.local_method(&self) @local {}
+fn void Thing.public_method(&self) {}
+
+module app;
+import ge2d;
+
+fn void main()
+{
+	Thing thing;
+	thing.|||
+}`, "game.c3")
+
+		assertCompletionLabels(t, completionList, "Thing.public_method")
+		assertCompletionLabelMissing(t, completionList, "Thing.local_method")
+	})
+
+	t.Run("same module declaration shows locals", func(t *testing.T) {
+		completionList := buildCompletion(t, `module ge2d;
+struct Thing {}
+int local_global @local;
+fn void local_function() @local {}
+fn void Thing.local_method(&self) @local {}
+
+fn void main()
+{
+	local_|||
+}`, "game.c3")
+
+		assertCompletionLabels(t, completionList, "local_global", "local_function")
+
+		completionList = buildCompletion(t, `module ge2d;
+struct Thing {}
+fn void Thing.local_method(&self) @local {}
+
+fn void main()
+{
+	Thing thing;
+	thing.|||
+}`, "game.c3")
+
+		assertCompletionLabels(t, completionList, "Thing.local_method")
+	})
+
+	t.Run("repeated same-name module declaration hides locals from other fragment", func(t *testing.T) {
+		completionList := buildCompletion(t, `module ge2d;
+int local_global @local;
+fn void local_function() @local {}
+
+module ge2d;
+fn void main()
+{
+	ge2d::local_|||
+}`, "game.c3")
+
+		assertCompletionLabelMissing(t, completionList, "local_global")
+		assertCompletionLabelMissing(t, completionList, "local_function")
+	})
+}
+
+func TestBuildCompletionList_sameModuleNameAcrossFiles_privateVisibleLocalHidden(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("lib.c3", `module ge2d;
+int private_global @private;
+int local_global @local;
+fn void private_function() @private {}
+fn void local_function() @local {}`)
+
+	appSource, position := parseBodyWithCursor(`module ge2d;
+
+fn void main()
+{
+	ge2d::|||
+}`)
+	state.registerDoc("main.c3", appSource)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "main.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "private_global", "private_function")
+	assertCompletionLabelMissing(t, completionList, "local_global")
+	assertCompletionLabelMissing(t, completionList, "local_function")
+}
+
+func TestBuildCompletionList_receiverMethodIndexHidesSameModuleNameForeignLocalMethods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("type.c3", `module ge2d;
+struct Thing { int value; }`)
+	state.registerDoc("methods.c3", `module ge2d;
+fn void Thing.private_method(&self) @private {}
+fn void Thing.local_method(&self) @local {}`)
+
+	appSource, position := parseBodyWithCursor(`module ge2d;
+
+fn void main()
+{
+	Thing thing;
+	thing.|||
+}`)
+	state.registerDoc("main.c3", appSource)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "main.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "Thing.private_method")
+	assertCompletionLabelMissing(t, completionList, "Thing.local_method")
 }
 
 func TestBuildCompletionList_explicitModulePathHidesForeignPrivateChildModules(t *testing.T) {
@@ -4958,6 +5713,25 @@ fn void main()
 
 	assertCompletionLabels(t, completionList, "front_facing", "normal")
 	assertCompletionKind(t, completionList, "front_facing", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_initializer_struct_return_suggests_members(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct Day1 (Day)
+{
+	String input;
+}
+
+fn Day1 create()
+{
+	return { .||| };
+}`))
+
+	assertCompletionLabels(t, completionList, "input")
+	assertCompletionKind(t, completionList, "input", protocol.CompletionItemKindField)
+	assertCompletionLabelMissing(t, completionList, "Day1")
+	assertCompletionLabelMissing(t, completionList, "String")
 }
 
 func TestBuildCompletionList_initializer_struct_prefix_replaces_only_identifier(t *testing.T) {
