@@ -16,18 +16,17 @@ func (h *Server) TextDocumentSignatureHelp(context *glsp.Context, params *protoc
 	unlockState := h.state.LockRead()
 	defer unlockState()
 
-	// Rewind position after previous "("
 	docId := utils.NormalizePath(params.TextDocument.URI)
 	doc := h.state.GetDocument(docId)
-	posOption := doc.SourceCode.RewindBeforePreviousParenthesis(symbols.NewPositionFromLSPPosition(params.Position))
+	callContext := signatureHelpCallContextAtCursor(doc.SourceCode, symbols.NewPositionFromLSPPosition(params.Position))
 
-	if posOption.IsNone() {
+	if callContext.IsNone() {
 		return nil, nil
 	}
 
 	foundSymbolOption := h.search.FindSymbolDeclarationInWorkspace(
 		docId,
-		posOption.Get(),
+		callContext.Get().targetPosition,
 		h.state,
 	)
 	if foundSymbolOption.IsNone() {
@@ -40,13 +39,10 @@ func (h *Server) TextDocumentSignatureHelp(context *glsp.Context, params *protoc
 		return nil, nil
 	}
 
-	callTarget := doc.SourceCode.SymbolInPosition(posOption.Get(), h.state.GetUnitModulesByDoc(docId))
+	callTarget := doc.SourceCode.SymbolInPosition(callContext.Get().targetPosition, h.state.GetUnitModulesByDoc(docId))
 	receiverBoundCall := function.GetTypeIdentifier() != "" && callTarget.HasAccessPath()
 	omitImplicitReceiver := receiverBoundCall
 	argsToStringify, parameters := signatureHelpParameters(function, omitImplicitReceiver)
-
-	// Count number of commas (,) written from previous `(`
-	activeParameter := countWrittenArguments(posOption.Get(), doc.SourceCode)
 
 	var docs any = nil
 	docComment := function.GetDocComment()
@@ -62,10 +58,8 @@ func (h *Server) TextDocumentSignatureHelp(context *glsp.Context, params *protoc
 		Parameters:    parameters,
 		Documentation: docs,
 	}
-	if activeParameter.IsSome() {
-		arg := activeParameter.Get()
-		signature.ActiveParameter = &arg
-	}
+	arg := callContext.Get().activeParameter
+	signature.ActiveParameter = &arg
 
 	signatureHelp := protocol.SignatureHelp{
 		Signatures: []protocol.SignatureInformation{signature},
@@ -116,25 +110,155 @@ func signatureHelpParameterLabel(arg *symbols.Variable) string {
 	return label
 }
 
-func countWrittenArguments(startArgumentsPosition symbols.Position, s sourcecode.SourceCode) option.Option[uint32] {
-	index := startArgumentsPosition.IndexIn(s.Text)
-	commas := uint32(0)
-	length := len(s.Text)
-	for {
-		if index >= length {
-			break
-		}
+// signatureHelpCallContext describes the call expression whose signature should
+// be displayed at the cursor. targetPosition points at the callable token just
+// before the opening parenthesis, and activeParameter is the zero-based argument
+// index within that call as the user sees it.
+type signatureHelpCallContext struct {
+	targetPosition  symbols.Position
+	activeParameter uint32
+}
 
-		if rune(s.Text[index]) == ')' {
-			return option.None[uint32]()
-		}
+// signatureHelpCallFrame tracks one delimiter pair while scanning from the
+// start of the source to the cursor. Only call-like parentheses increment
+// activeParameter on top-level commas; bracket, brace, and grouping frames keep
+// commas inside nested expressions from changing the surrounding call argument.
+type signatureHelpCallFrame struct {
+	kind            byte
+	isCall          bool
+	targetOffset    int
+	activeParameter uint32
+}
 
-		if rune(s.Text[index]) == ',' {
-			commas++
-		}
-
-		index++
+// signatureHelpCallContextAtCursor returns the innermost active call expression
+// containing cursorPosition. The scan is delimiter-aware rather than a comma
+// split: commas inside nested function calls, brackets, braces, strings, chars,
+// and line comments do not affect the outer call's active parameter.
+func signatureHelpCallContextAtCursor(s sourcecode.SourceCode, cursorPosition symbols.Position) option.Option[signatureHelpCallContext] {
+	if s.PositionIsPastLastLine(cursorPosition) {
+		return option.None[signatureHelpCallContext]()
 	}
 
-	return option.Some(commas)
+	cursorOffset := cursorPosition.IndexIn(s.Text)
+	if cursorOffset < 0 {
+		return option.None[signatureHelpCallContext]()
+	}
+	if cursorOffset > len(s.Text) {
+		cursorOffset = len(s.Text)
+	}
+
+	stack := []signatureHelpCallFrame{}
+	for i := 0; i < cursorOffset; i++ {
+		ch := s.Text[i]
+
+		if ch == '"' || ch == '\'' {
+			i = skipQuotedLiteral(s.Text, i, cursorOffset)
+			continue
+		}
+		if ch == '/' && i+1 < cursorOffset && s.Text[i+1] == '/' {
+			i = skipLineComment(s.Text, i, cursorOffset)
+			continue
+		}
+
+		switch ch {
+		case '(':
+			targetOffset, isCall := signatureHelpCallTargetOffset(s.Text, i)
+			stack = append(stack, signatureHelpCallFrame{
+				kind:         '(',
+				isCall:       isCall,
+				targetOffset: targetOffset,
+			})
+		case '[':
+			stack = append(stack, signatureHelpCallFrame{kind: '['})
+		case '{':
+			stack = append(stack, signatureHelpCallFrame{kind: '{'})
+		case ')':
+			stack = popMatchingSignatureHelpFrame(stack, '(')
+		case ']':
+			stack = popMatchingSignatureHelpFrame(stack, '[')
+		case '}':
+			stack = popMatchingSignatureHelpFrame(stack, '{')
+		case ',':
+			if len(stack) > 0 && stack[len(stack)-1].kind == '(' && stack[len(stack)-1].isCall {
+				stack[len(stack)-1].activeParameter++
+			}
+		}
+	}
+
+	for i := len(stack) - 1; i >= 0; i-- {
+		frame := stack[i]
+		if !frame.isCall {
+			continue
+		}
+		return option.Some(signatureHelpCallContext{
+			targetPosition:  s.OffsetToPosition(frame.targetOffset),
+			activeParameter: frame.activeParameter,
+		})
+	}
+
+	return option.None[signatureHelpCallContext]()
+}
+
+// signatureHelpCallTargetOffset returns the offset of the token before an
+// opening parenthesis when that parenthesis appears to start a function or
+// method call. Grouping parentheses return false so they do not trigger
+// signature help on their own.
+func signatureHelpCallTargetOffset(source string, openParenOffset int) (int, bool) {
+	for i := openParenOffset - 1; i >= 0; i-- {
+		switch source[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			return i, utils.IsAZ09_(rune(source[i]))
+		}
+	}
+
+	return 0, false
+}
+
+// popMatchingSignatureHelpFrame removes frames through the nearest matching
+// opener. This keeps recovery predictable in temporarily invalid code where a
+// user may have extra closing delimiters while editing a call.
+func popMatchingSignatureHelpFrame(stack []signatureHelpCallFrame, opener byte) []signatureHelpCallFrame {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if stack[i].kind == opener {
+			return stack[:i]
+		}
+	}
+
+	return stack
+}
+
+// skipQuotedLiteral advances from a string or character quote to its closing
+// quote, respecting backslash escapes. If the literal is still open at the
+// cursor, the caller will stop scanning at the cursor.
+func skipQuotedLiteral(source string, quoteOffset int, cursorOffset int) int {
+	quote := source[quoteOffset]
+	escaped := false
+	for i := quoteOffset + 1; i < cursorOffset; i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if source[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if source[i] == quote {
+			return i
+		}
+	}
+
+	return cursorOffset
+}
+
+// skipLineComment advances from a `//` comment to the next newline or cursor.
+func skipLineComment(source string, slashOffset int, cursorOffset int) int {
+	for i := slashOffset + 2; i < cursorOffset; i++ {
+		if source[i] == '\n' {
+			return i
+		}
+	}
+
+	return cursorOffset
 }

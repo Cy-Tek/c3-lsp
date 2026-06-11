@@ -218,6 +218,101 @@ fn InterfaceList* InterfaceList.tinit(&self, sz initial_capacity = 16) {}`)
 	}, signature.Documentation)
 }
 
+func TestTextDocumentSignatureHelpActiveParameter(t *testing.T) {
+	cases := []struct {
+		name            string
+		call            string
+		expectedLabel   string
+		activeParameter uint32
+	}{
+		{
+			name:            "first argument",
+			call:            `target(|||);`,
+			expectedLabel:   "app::target(int first, int second, int third)",
+			activeParameter: 0,
+		},
+		{
+			name:            "second argument after comma",
+			call:            `target(1, |||);`,
+			expectedLabel:   "app::target(int first, int second, int third)",
+			activeParameter: 1,
+		},
+		{
+			name:            "third argument after completed nested call with commas",
+			call:            `target(foo(bar(baz, boo), foo_2), 2, |||);`,
+			expectedLabel:   "app::target(int first, int second, int third)",
+			activeParameter: 2,
+		},
+		{
+			name:            "inner nested call second argument",
+			call:            `target(foo(bar(baz, |||), foo_2), 2, 3);`,
+			expectedLabel:   "app::bar(int value, int other)",
+			activeParameter: 1,
+		},
+		{
+			name:            "second argument after string containing comma",
+			call:            `target("hello, world", |||);`,
+			expectedLabel:   "app::target(int first, int second, int third)",
+			activeParameter: 1,
+		},
+		{
+			name:            "second argument after indexing expression with comma",
+			call:            `target(values[one, two], |||);`,
+			expectedLabel:   "app::target(int first, int second, int third)",
+			activeParameter: 1,
+		},
+		{
+			name:            "receiver method omits self but highlights visible parameter",
+			call:            `texture.update(rect, |||);`,
+			expectedLabel:   "app::Texture.update(Rect rect, int pitch)",
+			activeParameter: 1,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newUsageTestServer(t)
+			source, position := parseUsageBodyWithCursor(`module app;
+
+struct Texture {}
+struct Rect {}
+int one;
+int two;
+int[] values;
+Rect rect;
+Texture texture;
+
+fn int foo(int value, int other) { return value; }
+fn int bar(int value, int other) { return value; }
+fn int target(int first, int second, int third) { return first; }
+fn void Texture.update(&self, Rect rect, int pitch) {}
+
+fn void main()
+{
+	` + tt.call + `
+}`)
+			appURI := "file:///tmp/app.c3"
+			registerUsageTestDoc(t, server, "/tmp/app.c3", source)
+
+			signatureHelp, err := server.TextDocumentSignatureHelp(nil, &protocol.SignatureHelpParams{
+				TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+					Position:     position.ToLSPPosition(),
+				},
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, signatureHelp)
+			require.Len(t, signatureHelp.Signatures, 1)
+
+			signature := signatureHelp.Signatures[0]
+			require.NotNil(t, signature.ActiveParameter)
+			assert.Equal(t, tt.expectedLabel, signature.Label)
+			assert.Equal(t, tt.activeParameter, *signature.ActiveParameter)
+		})
+	}
+}
+
 func TestTextDocumentDocumentHighlightReturnsSameDocumentOccurrences(t *testing.T) {
 	server := newUsageTestServer(t)
 	source, position := parseUsageBodyWithCursor(`module app;
