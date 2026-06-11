@@ -77,6 +77,7 @@ func (p *Parser) nodeToConstDef(node *sitter.Node, currentModule *idx.Module, do
 	)
 
 	constdef.AddConstants(constants)
+	constdef.SetAttributes(directAttributes(node, sourceCode))
 
 	return constdef
 }

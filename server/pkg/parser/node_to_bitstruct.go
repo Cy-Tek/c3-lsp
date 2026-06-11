@@ -30,8 +30,6 @@ func (p *Parser) nodeToBitStruct(node *sitter.Node, currentModule *idx.Module, d
 					interfaces = append(interfaces, n.Content(sourceCode))
 				}
 			}
-		case "attributes":
-			// TODO attributes
 		case "type":
 			bakedType = p.typeNodeToType(child, currentModule, sourceCode)
 		}
@@ -47,6 +45,7 @@ func (p *Parser) nodeToBitStruct(node *sitter.Node, currentModule *idx.Module, d
 		idx.NewRangeFromTreeSitterPositions(nameNode.StartPoint(), nameNode.EndPoint()),
 		declarationRange(node),
 	)
+	_struct.SetAttributes(directAttributes(node, sourceCode))
 
 	return _struct
 }

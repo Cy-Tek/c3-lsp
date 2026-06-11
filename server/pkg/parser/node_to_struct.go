@@ -52,12 +52,9 @@ func (p *Parser) nodeToStruct(node *sitter.Node, currentModule *idx.Module, docI
 					interfaces = append(interfaces, n.Content(sourceCode))
 				}
 			}
-		case "attributes":
-			// TODO attributes
 		}
 	}
 
-	// TODO parse attributes
 	bodyNode := node.ChildByFieldName("body")
 	structFields := make([]*idx.StructMember, 0)
 
@@ -84,6 +81,7 @@ func (p *Parser) nodeToStruct(node *sitter.Node, currentModule *idx.Module, docI
 			declarationRange(node),
 		)
 	}
+	_struct.SetAttributes(directAttributes(node, sourceCode))
 
 	return _struct, membersNeedingSubtypingResolve
 }

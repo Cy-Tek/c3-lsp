@@ -25,8 +25,6 @@ fault_body: $ => seq(
 ),
 */
 func (p *Parser) nodeToFault(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) idx.Fault {
-	// TODO parse attributes
-
 	baseType := "" // TODO Parse type!
 	module := currentModule.GetModuleString()
 	var constants []*idx.FaultConstant
@@ -58,6 +56,7 @@ func (p *Parser) nodeToFault(node *sitter.Node, currentModule *idx.Module, docId
 		idRange,
 		declarationRange(node),
 	)
+	fault.SetAttributes(directAttributes(node, sourceCode))
 
 	return fault
 }

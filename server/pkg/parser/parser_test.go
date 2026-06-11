@@ -9,6 +9,7 @@ import (
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	idx "github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tliron/commonlog"
 )
 
@@ -508,6 +509,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(2, 7, 2, 11).
 		WithDocumentRange(2, 1, 2, 18).
 		Build()
+	setExpectedModuleDeclaration(expectedDefKilo, module)
 	expectedDefKilo.SetDocComment(cast.ToPtr(idx.NewDocComment("docs")))
 	assert.Equal(t, expectedDefKilo, module.Defs["Kilo"])
 	assert.Same(t, module.Children()[0], module.Defs["Kilo"])
@@ -519,6 +521,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(3, 7, 3, 14).
 		WithDocumentRange(3, 1, 3, 23).
 		Build()
+	setExpectedModuleDeclaration(expectedDefKiloPtr, module)
 	assert.Equal(t, expectedDefKiloPtr, module.Defs["KiloPtr"])
 	assert.Same(t, module.Children()[1], module.Defs["KiloPtr"])
 
@@ -527,6 +530,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(4, 7, 4, 17).
 		WithDocumentRange(4, 1, 4, 76).
 		Build()
+	setExpectedModuleDeclaration(expectedDefFunction, module)
 
 	assert.Equal(t, expectedDefFunction, module.Defs["MyFunction"])
 	assert.Same(t, module.Children()[2], module.Defs["MyFunction"])
@@ -546,6 +550,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(5, 7, 5, 12).
 		WithDocumentRange(5, 1, 5, 40).
 		Build()
+	setExpectedModuleDeclaration(expectedDefTypeWithGenerics, module)
 
 	assert.Equal(t, expectedDefTypeWithGenerics, module.Defs["MyMap"])
 	assert.Same(t, module.Children()[3], module.Defs["MyMap"])
@@ -557,6 +562,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(6, 7, 6, 13).
 		WithDocumentRange(6, 1, 6, 31).
 		Build()
+	setExpectedModuleDeclaration(expectedDefTypeWithModulePath, module)
 
 	assert.Equal(t, expectedDefTypeWithModulePath, module.Defs["Camera"])
 	assert.Same(t, module.Children()[4], module.Defs["Camera"])
@@ -566,6 +572,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(13, 7, 13, 11).
 		WithDocumentRange(13, 1, 13, 24).
 		Build()
+	setExpectedModuleDeclaration(expectedDefTypeAliasingToFunc, module)
 
 	assert.Equal(t, expectedDefTypeAliasingToFunc, module.Defs["func"])
 	assert.Same(t, module.Children()[7], module.Defs["func"])
@@ -575,6 +582,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(14, 7, 14, 21).
 		WithDocumentRange(14, 1, 14, 35).
 		Build()
+	setExpectedModuleDeclaration(expectedDefTypeAliasingToGlobalVar, module)
 
 	assert.Equal(t, expectedDefTypeAliasingToGlobalVar, module.Defs["aliased_global"])
 	assert.Same(t, module.Children()[8], module.Defs["aliased_global"])
@@ -584,6 +592,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(15, 7, 15, 18).
 		WithDocumentRange(15, 1, 15, 30).
 		Build()
+	setExpectedModuleDeclaration(expectedDefTypeAliasingToConst, module)
 
 	assert.Equal(t, expectedDefTypeAliasingToConst, module.Defs["CONST_ALIAS"])
 	assert.Same(t, module.Children()[9], module.Defs["CONST_ALIAS"])
@@ -593,6 +602,7 @@ func TestExtractSymbols_finds_definition(t *testing.T) {
 		WithIdentifierRange(16, 7, 16, 19).
 		WithDocumentRange(16, 1, 16, 25).
 		Build()
+	setExpectedModuleDeclaration(expectedDefTypeAliasingToMacro, module)
 
 	assert.Equal(t, expectedDefTypeAliasingToMacro, module.Defs["@macro_alias"])
 	assert.Same(t, module.Children()[10], module.Defs["@macro_alias"])
@@ -642,6 +652,7 @@ func TestExtractSymbols_finds_distinct(t *testing.T) {
 		WithIdentifierRange(2, 9, 2, 13).
 		WithDocumentRange(2, 1, 2, 20).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctKilo, module)
 	expectedDistinctKilo.SetDocComment(cast.ToPtr(idx.NewDocComment("docs")))
 	assert.Equal(t, expectedDistinctKilo, module.Distincts["Kilo"])
 	assert.Same(t, module.Children()[0], module.Distincts["Kilo"])
@@ -654,6 +665,7 @@ func TestExtractSymbols_finds_distinct(t *testing.T) {
 		WithIdentifierRange(3, 9, 3, 16).
 		WithDocumentRange(3, 1, 3, 25).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctKiloPtr, module)
 	assert.Equal(t, expectedDistinctKiloPtr, module.Distincts["KiloPtr"])
 	assert.Same(t, module.Children()[1], module.Distincts["KiloPtr"])
 
@@ -673,6 +685,7 @@ func TestExtractSymbols_finds_distinct(t *testing.T) {
 		WithIdentifierRange(4, 9, 4, 14).
 		WithDocumentRange(4, 1, 4, 42).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctTypeWithGenerics, module)
 
 	assert.Equal(t, expectedDistinctTypeWithGenerics, module.Distincts["MyMap"])
 	assert.Same(t, module.Children()[2], module.Distincts["MyMap"])
@@ -685,6 +698,7 @@ func TestExtractSymbols_finds_distinct(t *testing.T) {
 		WithIdentifierRange(5, 9, 5, 15).
 		WithDocumentRange(5, 1, 5, 33).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctTypeWithModulePath, module)
 
 	assert.Equal(t, expectedDistinctTypeWithModulePath, module.Distincts["Camera"])
 	assert.Same(t, module.Children()[3], module.Distincts["Camera"])
@@ -713,6 +727,7 @@ func TestExtractSymbols_finds_distinct_with_inline(t *testing.T) {
 		WithIdentifierRange(2, 9, 2, 13).
 		WithDocumentRange(2, 1, 2, 27).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctKilo, module)
 	expectedDistinctKilo.SetDocComment(cast.ToPtr(idx.NewDocComment("docs")))
 	assert.Equal(t, expectedDistinctKilo, module.Distincts["Kilo"])
 	assert.Same(t, module.Children()[0], module.Distincts["Kilo"])
@@ -725,6 +740,7 @@ func TestExtractSymbols_finds_distinct_with_inline(t *testing.T) {
 		WithIdentifierRange(3, 9, 3, 16).
 		WithDocumentRange(3, 1, 3, 32).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctKiloPtr, module)
 	assert.Equal(t, expectedDistinctKiloPtr, module.Distincts["KiloPtr"])
 	assert.Same(t, module.Children()[1], module.Distincts["KiloPtr"])
 
@@ -744,6 +760,7 @@ func TestExtractSymbols_finds_distinct_with_inline(t *testing.T) {
 		WithIdentifierRange(4, 9, 4, 14).
 		WithDocumentRange(4, 1, 4, 49).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctTypeWithGenerics, module)
 
 	assert.Equal(t, expectedDistinctTypeWithGenerics, module.Distincts["MyMap"])
 	assert.Same(t, module.Children()[2], module.Distincts["MyMap"])
@@ -756,6 +773,7 @@ func TestExtractSymbols_finds_distinct_with_inline(t *testing.T) {
 		WithIdentifierRange(5, 9, 5, 15).
 		WithDocumentRange(5, 1, 5, 40).
 		Build()
+	setExpectedModuleDeclaration(expectedDistinctTypeWithModulePath, module)
 
 	assert.Equal(t, expectedDistinctTypeWithModulePath, module.Distincts["Camera"])
 	assert.Same(t, module.Children()[3], module.Distincts["Camera"])
@@ -908,7 +926,7 @@ func TestExtractSymbols_find_module(t *testing.T) {
 		assert.Equal(t, "foo", module.GetModuleString(), "module name is wrong")
 		assert.Equal(t, "foo", module.GetName(), "module name is wrong")
 		assert.Equal(t, "docs foo", module.GetDocComment().GetBody(), "module doc comment is wrong")
-		assert.Equal(t, idx.NewRange(2, 1, 3, 14), module.GetDocumentRange(), "Wrong range for foo module")
+		assert.Equal(t, idx.NewRange(2, 1, 6, 1), module.GetDocumentRange(), "Wrong range for foo module")
 
 		module = symbols.Get("foo2")
 		assert.Equal(t, "foo2", module.GetModuleString(), "module name is wrong")
@@ -928,6 +946,77 @@ func TestExtractSymbols_find_module(t *testing.T) {
 		assert.Equal(t, "std::core", module.GetName(), "module name is wrong")
 		assert.Equal(t, true, module.IsPrivate(), "module should be marked as private")
 	})
+
+	t.Run("module declaration identity separates repeated module declarations", func(t *testing.T) {
+		source := `module app;
+int first @local;
+const int FIRST @local = 1;
+struct Thing {}
+fn void Thing.first_method(&self) @local {}
+
+module app;
+int second @local;`
+
+		doc := document.NewDocument("filename.c3", source)
+		parser := createParser()
+		symbols, _ := parser.ParseSymbols(&doc)
+		modules := symbols.Modules()
+
+		require.Len(t, modules, 2)
+		require.NotEmpty(t, modules[0].GetModuleDeclarationID())
+		require.NotEmpty(t, modules[1].GetModuleDeclarationID())
+		assert.NotEqual(t, modules[0].GetModuleDeclarationID(), modules[1].GetModuleDeclarationID())
+		assert.Equal(t, modules[0].GetModuleDeclarationID(), modules[0].Variables["first"].GetModuleDeclarationID())
+		assert.Equal(t, modules[0].GetModuleDeclarationID(), modules[0].Variables["FIRST"].GetModuleDeclarationID())
+		assert.Equal(t, modules[0].GetModuleDeclarationID(), modules[0].ChildrenFunctions[0].GetModuleDeclarationID())
+		assert.Equal(t, modules[1].GetModuleDeclarationID(), modules[1].Variables["second"].GetModuleDeclarationID())
+		assert.True(t, modules[0].Variables["first"].IsLocal())
+		assert.True(t, modules[0].Variables["FIRST"].IsLocal())
+		assert.True(t, modules[0].ChildrenFunctions[0].IsLocal())
+		assert.True(t, modules[1].Variables["second"].IsLocal())
+	})
+
+	t.Run("module visibility is inherited by child declarations unless overridden", func(t *testing.T) {
+		source := `module app @private;
+int hidden_global;
+int visible_global @public;
+struct HiddenStruct {}
+struct VisibleStruct @public {}
+enum HiddenEnum { A }
+enum VisibleEnum @public { B }
+constdef HiddenConstDef : int { VALUE = 1 }
+constdef VisibleConstDef : int @public { VALUE = 1 }
+fn void hidden_function() {}
+fn void visible_function() @public {}
+
+module local_app @local;
+int local_global;
+fn void local_function() {}
+fn void public_function() @public {}`
+
+		doc := document.NewDocument("filename.c3", source)
+		parser := createParser()
+		symbols, _ := parser.ParseSymbols(&doc)
+
+		privateModule := symbols.Get("app")
+		assert.True(t, privateModule.Variables["hidden_global"].IsPrivate())
+		assert.False(t, privateModule.Variables["visible_global"].IsPrivate())
+		assert.False(t, privateModule.Variables["visible_global"].IsLocal())
+		assert.True(t, privateModule.Structs["HiddenStruct"].IsPrivate())
+		assert.False(t, privateModule.Structs["VisibleStruct"].IsPrivate())
+		assert.True(t, privateModule.Enums["HiddenEnum"].IsPrivate())
+		assert.False(t, privateModule.Enums["VisibleEnum"].IsPrivate())
+		assert.True(t, privateModule.ConstDefs["HiddenConstDef"].IsPrivate())
+		assert.False(t, privateModule.ConstDefs["VisibleConstDef"].IsPrivate())
+		assert.True(t, privateModule.GetChildrenFunctionByName("hidden_function").Get().IsPrivate())
+		assert.False(t, privateModule.GetChildrenFunctionByName("visible_function").Get().IsPrivate())
+
+		localModule := symbols.Get("local_app")
+		assert.True(t, localModule.Variables["local_global"].IsLocal())
+		assert.True(t, localModule.GetChildrenFunctionByName("local_function").Get().IsLocal())
+		assert.False(t, localModule.GetChildrenFunctionByName("public_function").Get().IsLocal())
+		assert.False(t, localModule.GetChildrenFunctionByName("public_function").Get().IsPrivate())
+	})
 }
 
 func TestExtractSymbols_find_imports(t *testing.T) {
@@ -936,6 +1025,8 @@ func TestExtractSymbols_find_imports(t *testing.T) {
 	import some, other, foo::bar::final;
 	import another;
 	import another2;
+	import hidden @public;
+	import hidden::child @public @norecurse;
 	int value = 1;
 	`
 
@@ -943,7 +1034,17 @@ func TestExtractSymbols_find_imports(t *testing.T) {
 	parser := createParser()
 	symbols, _ := parser.ParseSymbols(&doc)
 
-	assert.Equal(t, []string{"some", "other", "foo::bar::final", "another", "another2"}, symbols.Get("foo").Imports)
+	module := symbols.Get("foo")
+	assert.Equal(t, []string{"some", "other", "foo::bar::final", "another", "another2", "hidden", "hidden::child"}, module.Imports)
+	require.Len(t, module.ImportDeclarations, 7)
+	assert.Equal(t, idx.ImportDeclaration{
+		Path:       "hidden",
+		Attributes: []string{"@public"},
+	}, module.ImportDeclarations[5])
+	assert.Equal(t, idx.ImportDeclaration{
+		Path:       "hidden::child",
+		Attributes: []string{"@public", "@norecurse"},
+	}, module.ImportDeclarations[6])
 }
 
 func TestExtractSymbols_module_with_generics(t *testing.T) {

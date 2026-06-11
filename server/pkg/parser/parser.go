@@ -79,7 +79,7 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 		nodeType := node.Type()
 		nodeEndPoint := idx.NewPositionFromTreeSitterPoint(node.EndPoint())
 
-		if nodeType != "module_declaration" && nodeType != "doc_comment" {
+		if nodeType != "module_declaration" && nodeType != "doc_comment" && moduleSymbol == nil {
 			moduleSymbol = parsedModules.GetOrInitModule(
 				lastModuleName,
 				&doc.URI,
@@ -93,6 +93,10 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 			lastDocComment = cast.ToPtr(p.nodeToDocComment(node, sourceCode))
 		case "module_declaration":
 			anonymousModuleName = false
+			start := declarationRange(node).Start
+			if moduleSymbol != nil {
+				moduleSymbol.SetEndPosition(start)
+			}
 			module, _, _ := p.nodeToModule(doc, node, sourceCode)
 			lastModuleName = module.GetName()
 			moduleSymbol = parsedModules.UpdateOrInitModule(
@@ -100,7 +104,6 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 				doc.ContextSyntaxTree.RootNode(),
 			)
 
-			start := declarationRange(node).Start
 			moduleSymbol.SetStartPosition(start)
 			moduleSymbol.ChangeModule(lastModuleName)
 
@@ -110,7 +113,7 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 
 		case "import_declaration":
 			imports := p.nodeToImport(doc, node, sourceCode)
-			moduleSymbol.AddImports(imports)
+			moduleSymbol.AddImportDeclarations(imports)
 
 		case "declaration":
 			variables := p.variableDeclarationNodeToVariable(node, moduleSymbol, &doc.URI, sourceCode)

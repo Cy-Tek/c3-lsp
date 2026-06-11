@@ -14,6 +14,10 @@ func assertVariableFound(t *testing.T, name string, symbols idx.Function) {
 	assert.True(t, ok)
 }
 
+func setExpectedModuleDeclaration(symbol interface{ SetModuleDeclarationID(string) }, module *idx.Module) {
+	symbol.SetModuleDeclarationID(module.GetModuleDeclarationID())
+}
+
 func TestExtractSymbols_find_variables(t *testing.T) {
 	source := `
 	<* docs *>

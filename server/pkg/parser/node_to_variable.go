@@ -9,6 +9,7 @@ func (p *Parser) variableDeclarationNodeToVariable(declarationNode *sitter.Node,
 	var variables []*idx.Variable
 	//var typeNodeContent string
 	var vType idx.Type
+	attributes := directAttributes(declarationNode, sourceCode)
 
 	//fmt.Println(declarationNode.ChildCount())
 	//fmt.Println(declarationNode)
@@ -37,6 +38,7 @@ func (p *Parser) variableDeclarationNodeToVariable(declarationNode *sitter.Node,
 					declarationNode.StartPoint(),
 					declarationNode.EndPoint()),
 			)
+			variable.SetAttributes(attributes)
 			variables = append(variables, &variable)
 		case "identifier_list":
 			for j := 0; j < int(n.ChildCount()); j++ {
@@ -59,6 +61,7 @@ func (p *Parser) variableDeclarationNodeToVariable(declarationNode *sitter.Node,
 						declarationNode.StartPoint(),
 						declarationNode.EndPoint()),
 				)
+				variable.SetAttributes(attributes)
 				variables = append(variables, &variable)
 			}
 		case ";":
@@ -117,6 +120,7 @@ func (p *Parser) nodeToConstant(node *sitter.Node, currentModule *idx.Module, do
 			node.StartPoint(),
 			node.EndPoint()),
 	)
+	constant.SetAttributes(directAttributes(node, sourceCode))
 
 	return constant
 }

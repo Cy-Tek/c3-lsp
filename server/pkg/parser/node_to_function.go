@@ -382,6 +382,7 @@ func (p *Parser) nodeToMacro(node *sitter.Node, currentModule *idx.Module, docId
 			declarationRange(node),
 		)
 	}
+	symbol.SetAttributes(directAttributes(node, sourceCode))
 
 	if node.ChildByFieldName("body") != nil {
 		variables := p.FindVariableDeclarations(node, currentModule.GetModuleString(), currentModule, docId, sourceCode)

@@ -62,6 +62,7 @@ func (p *Parser) nodeToModule(doc *document.Document, node *sitter.Node, sourceC
 		symbols.NewRangeFromTreeSitterPositions(name.StartPoint(), name.EndPoint()),
 		symbols.NewRangeFromTreeSitterPositions(name.StartPoint(), name.EndPoint()),
 	)
+	module.SetModuleDeclarationID(symbols.NewModuleDeclarationID(doc.URI, moduleName, declarationRange(node).Start))
 	module.SetAttributes(attributes)
 	module.SetGenericParameters(generic_parameters)
 
@@ -76,8 +77,9 @@ func (p *Parser) nodeToModule(doc *document.Document, node *sitter.Node, sourceC
 	      ';'
 	    ),
 */
-func (p *Parser) nodeToImport(doc *document.Document, node *sitter.Node, sourceCode []byte) []string {
-	imports := []string{}
+func (p *Parser) nodeToImport(doc *document.Document, node *sitter.Node, sourceCode []byte) []symbols.ImportDeclaration {
+	imports := []symbols.ImportDeclaration{}
+	attributes := importDeclarationAttributes(node, sourceCode)
 
 	for i := 0; i < int(node.ChildCount()); i++ {
 		n := node.Child(i)
@@ -86,7 +88,7 @@ func (p *Parser) nodeToImport(doc *document.Document, node *sitter.Node, sourceC
 		case "import_path":
 			pathNode := childByType(n, "path_ident")
 			if pathNode != nil {
-				imports = append(imports, pathNode.Content(sourceCode))
+				imports = append(imports, symbols.ImportDeclaration{Path: pathNode.Content(sourceCode)})
 			}
 		case "path_ident":
 			temp_mod := ""
@@ -96,9 +98,43 @@ func (p *Parser) nodeToImport(doc *document.Document, node *sitter.Node, sourceC
 					temp_mod += sn.Content(sourceCode)
 				}
 			}
-			imports = append(imports, temp_mod)
+			imports = append(imports, symbols.ImportDeclaration{Path: temp_mod})
+		}
+	}
+
+	if len(attributes) > 0 {
+		for i := range imports {
+			imports[i].Attributes = append([]string(nil), attributes...)
 		}
 	}
 
 	return imports
+}
+
+// importDeclarationAttributes returns the attributes attached to an import
+// declaration, preserving source order.
+//
+// The tree-sitter import shape can nest the attributes below the declaration
+// wrapper, so this helper performs a narrow recursive scan under the import
+// declaration instead of assuming the attributes node is a direct child.
+func importDeclarationAttributes(node *sitter.Node, sourceCode []byte) []string {
+	attributes := []string{}
+	collectImportDeclarationAttributes(node, sourceCode, &attributes)
+
+	return attributes
+}
+
+// collectImportDeclarationAttributes appends every attribute token found below
+// node to attributes.
+func collectImportDeclarationAttributes(node *sitter.Node, sourceCode []byte, attributes *[]string) {
+	if node.Type() == "attributes" {
+		for i := 0; i < int(node.ChildCount()); i++ {
+			*attributes = append(*attributes, node.Child(i).Content(sourceCode))
+		}
+		return
+	}
+
+	for i := 0; i < int(node.ChildCount()); i++ {
+		collectImportDeclarationAttributes(node.Child(i), sourceCode, attributes)
+	}
 }

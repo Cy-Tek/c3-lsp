@@ -235,12 +235,14 @@ func (f *Function) DisplaySignature(includeName bool) string {
 
 func (f *Function) AddVariables(variables []*Variable) {
 	for _, variable := range variables {
+		variable.SetModuleDeclarationID(f.GetModuleDeclarationID())
 		f.Variables[variable.Name] = variable
 		f.Insert(variable)
 	}
 }
 
 func (f *Function) AddVariable(variable *Variable) {
+	variable.SetModuleDeclarationID(f.GetModuleDeclarationID())
 	f.Variables[variable.Name] = variable
 	f.Insert(variable)
 }

@@ -34,13 +34,17 @@ func (g *ModuleGraph) ReplaceDocument(docId string, unitModules UnitModules) {
 	fragments := make(map[string]*symbols.Module)
 	for _, module := range unitModules.Modules() {
 		moduleName := module.GetName()
+		fragmentID := module.GetModuleDeclarationID()
+		if fragmentID == "" {
+			fragmentID = fmt.Sprintf("%s:%s", docId, moduleName)
+		}
 		node := g.nodes[moduleName]
 		if node == nil {
 			node = newModuleNode(moduleName)
 			g.nodes[moduleName] = node
 		}
-		node.fragmentsByDocument[docId] = module
-		fragments[moduleName] = module
+		node.fragmentsByID[fragmentID] = module
+		fragments[fragmentID] = module
 	}
 
 	if len(fragments) > 0 {
@@ -50,13 +54,14 @@ func (g *ModuleGraph) ReplaceDocument(docId string, unitModules UnitModules) {
 
 // DeleteDocument removes every fragment contributed by docId.
 func (g *ModuleGraph) DeleteDocument(docId string) {
-	for moduleName := range g.docToFragments[docId] {
+	for _, module := range g.docToFragments[docId] {
+		moduleName := module.GetName()
 		node := g.nodes[moduleName]
 		if node == nil {
 			continue
 		}
-		delete(node.fragmentsByDocument, docId)
-		if len(node.fragmentsByDocument) == 0 {
+		delete(node.fragmentsByID, module.GetModuleDeclarationID())
+		if len(node.fragmentsByID) == 0 {
 			delete(g.nodes, moduleName)
 		}
 	}
@@ -73,14 +78,15 @@ func (g *ModuleGraph) RenameDocument(oldDocId string, newDocId string) {
 	delete(g.docToFragments, oldDocId)
 	g.docToFragments[newDocId] = fragments
 
-	for moduleName, module := range fragments {
+	for oldFragmentID, module := range fragments {
+		moduleName := module.GetName()
 		retagModuleDocumentURI(module, newDocId)
 		node := g.nodes[moduleName]
 		if node == nil {
 			continue
 		}
-		delete(node.fragmentsByDocument, oldDocId)
-		node.fragmentsByDocument[newDocId] = module
+		delete(node.fragmentsByID, oldFragmentID)
+		node.fragmentsByID[module.GetModuleDeclarationID()] = module
 	}
 }
 
@@ -119,14 +125,15 @@ func (g *ModuleGraph) Clone() *ModuleGraph {
 	clone := NewModuleGraph()
 	for docId, fragments := range g.docToFragments {
 		clonedFragments := make(map[string]*symbols.Module, len(fragments))
-		for moduleName, module := range fragments {
-			clonedFragments[moduleName] = module
+		for fragmentID, module := range fragments {
+			clonedFragments[fragmentID] = module
+			moduleName := module.GetName()
 			node := clone.nodes[moduleName]
 			if node == nil {
 				node = newModuleNode(moduleName)
 				clone.nodes[moduleName] = node
 			}
-			node.fragmentsByDocument[docId] = module
+			node.fragmentsByID[fragmentID] = module
 		}
 		clone.docToFragments[docId] = clonedFragments
 	}
@@ -137,19 +144,19 @@ func (g *ModuleGraph) Clone() *ModuleGraph {
 // ModuleNode represents one logical C3 module assembled from one or more source
 // document fragments.
 type ModuleNode struct {
-	name                string
-	fragmentsByDocument map[string]*symbols.Module
+	name          string
+	fragmentsByID map[string]*symbols.Module
 }
 
 // newModuleNode creates the in-memory graph node for one logical module name.
 //
-// Fragments are keyed by document URI so document refresh, delete, and rename
-// can update only the declarations that came from the touched file while keeping
+// Fragments are keyed by module declaration ID so document refresh, delete, and
+// rename can update repeated same-name declarations independently while keeping
 // the logical module identity stable.
 func newModuleNode(name string) *ModuleNode {
 	return &ModuleNode{
-		name:                name,
-		fragmentsByDocument: make(map[string]*symbols.Module),
+		name:          name,
+		fragmentsByID: make(map[string]*symbols.Module),
 	}
 }
 
@@ -163,18 +170,19 @@ func (n *ModuleNode) Surface() *symbols.Module {
 // dominant for editor-facing features while preserving deterministic fallback
 // order for global indexes.
 func (n *ModuleNode) SurfaceForDocument(preferredDoc string) *symbols.Module {
-	docIds := n.orderedDocumentIds(preferredDoc)
-	if len(docIds) == 0 {
+	fragmentIDs := n.orderedFragmentIds(preferredDoc)
+	if len(fragmentIDs) == 0 {
 		return symbols.NewModule(n.name, "", symbols.Range{}, symbols.Range{})
 	}
 
-	first := n.fragmentsByDocument[docIds[0]]
+	first := n.fragmentsByID[fragmentIDs[0]]
 	surface := symbols.NewModule(
 		n.name,
 		first.GetDocumentURI(),
 		first.GetIdRange(),
 		first.GetDocumentRange(),
 	)
+	surface.SetModuleDeclarationID(first.GetModuleDeclarationID())
 	surface.GenericParameters = make(map[string]*symbols.GenericParameter)
 	surface.SetAttributes(first.GetAttributes())
 	if first.GetDocComment() != nil {
@@ -182,17 +190,26 @@ func (n *ModuleNode) SurfaceForDocument(preferredDoc string) *symbols.Module {
 	}
 
 	seenImports := make(map[string]bool)
+	seenImportDeclarations := make(map[string]bool)
 	seenFaults := make(map[string]bool)
 	seenFunctions := make(map[string]bool)
 
-	for _, docId := range docIds {
-		fragment := n.fragmentsByDocument[docId]
-		for _, imported := range fragment.Imports {
-			if imported == n.name || seenImports[imported] {
+	for _, fragmentID := range fragmentIDs {
+		fragment := n.fragmentsByID[fragmentID]
+		for _, imported := range fragment.ImportDeclarations {
+			if imported.Path == n.name {
 				continue
 			}
-			seenImports[imported] = true
-			surface.Imports = append(surface.Imports, imported)
+			if !seenImports[imported.Path] {
+				seenImports[imported.Path] = true
+				surface.Imports = append(surface.Imports, imported.Path)
+			}
+			importKey := fmt.Sprintf("%s:%v", imported.Path, imported.Attributes)
+			if seenImportDeclarations[importKey] {
+				continue
+			}
+			seenImportDeclarations[importKey] = true
+			surface.ImportDeclarations = append(surface.ImportDeclarations, imported)
 		}
 
 		for _, variable := range fragment.Variables {
@@ -269,38 +286,38 @@ func (n *ModuleNode) SurfaceForDocument(preferredDoc string) *symbols.Module {
 	return surface
 }
 
-// orderedDocumentIds returns the deterministic fragment order used for surface
+// orderedFragmentIds returns the deterministic fragment order used for surface
 // construction.
 //
 // preferredDoc, when present, is moved to the front so callers such as
 // completion can keep current-file duplicate declarations dominant. All
-// remaining fragments are sorted by document URI to keep indexes and tests
+// remaining fragments are sorted by declaration ID to keep indexes and tests
 // stable across Go map iteration order.
-func (n *ModuleNode) orderedDocumentIds(preferredDoc string) []string {
-	docIds := make([]string, 0, len(n.fragmentsByDocument))
-	for docId := range n.fragmentsByDocument {
-		if docId != preferredDoc {
-			docIds = append(docIds, docId)
+func (n *ModuleNode) orderedFragmentIds(preferredDoc string) []string {
+	preferredFragmentIds := []string{}
+	otherFragmentIds := []string{}
+	for fragmentID, module := range n.fragmentsByID {
+		if module.GetDocumentURI() == preferredDoc {
+			preferredFragmentIds = append(preferredFragmentIds, fragmentID)
+		} else {
+			otherFragmentIds = append(otherFragmentIds, fragmentID)
 		}
 	}
-	sort.Strings(docIds)
-	if preferredDoc != "" {
-		if _, exists := n.fragmentsByDocument[preferredDoc]; exists {
-			docIds = append([]string{preferredDoc}, docIds...)
-		}
-	}
+	sort.Strings(preferredFragmentIds)
+	sort.Strings(otherFragmentIds)
 
-	return docIds
+	return append(preferredFragmentIds, otherFragmentIds...)
 }
 
 // retagModuleDocumentURI updates the document ownership embedded in a module
 // fragment and its direct children.
 //
 // RenameDocument uses this so canonical surfaces and rebuilt indexes report the
-// new document URI after a file rename. The graph still stores the same parsed
-// symbol pointers; only their ownership tag changes.
+// new document URI and declaration ID after a file rename. The graph still
+// stores the same parsed symbol pointers; only their ownership tags change.
 func retagModuleDocumentURI(module *symbols.Module, docId string) {
 	module.SetDocumentURI(docId)
+	module.SetModuleDeclarationID(symbols.NewModuleDeclarationID(docId, module.GetName(), module.GetDocumentRange().Start))
 	for _, variable := range module.Variables {
 		variable.SetDocumentURI(docId)
 	}

@@ -39,7 +39,6 @@ alias_declaration: $ => seq(
 */
 func (p *Parser) nodeToDef(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) idx.Def {
 	//fmt.Println(node)
-	// TODO: attributes
 	docRange := declarationRange(node)
 	defBuilder := idx.NewDefBuilder("", currentModule.GetModuleString(), *docId).
 		WithDocumentRange(
@@ -72,5 +71,8 @@ func (p *Parser) nodeToDef(node *sitter.Node, currentModule *idx.Module, docId *
 		defBuilder.WithResolvesTo(bodyNode.Content(sourceCode))
 	}
 
-	return *defBuilder.Build()
+	def := defBuilder.Build()
+	def.SetAttributes(directAttributes(node, sourceCode))
+
+	return *def
 }

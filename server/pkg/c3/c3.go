@@ -41,7 +41,7 @@ var attributes = map[string]struct{}{
 	"@inline": {}, "@jump": {}, "@local": {}, "@maydiscard": {},
 	"@naked": {}, "@noinit": {}, "@noinline": {}, "@nodiscard": {},
 	"@operator": {}, "@overlap": {}, "@packed": {}, "@private": {},
-	"@pure": {}, "@reflect": {}, "@section": {}, "@test": {},
+	"@public": {}, "@pure": {}, "@reflect": {}, "@section": {}, "@test": {},
 	"@used": {}, "@wasm": {},
 }
 

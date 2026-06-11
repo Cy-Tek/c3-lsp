@@ -31,6 +31,22 @@ func directChildrenByType(node *sitter.Node, nodeType string) []*sitter.Node {
 	return children
 }
 
+// directAttributes returns the source text for attributes attached directly to
+// node, preserving their source order.
+func directAttributes(node *sitter.Node, sourceCode []byte) []string {
+	attributes := []string{}
+	attributesNode := childByType(node, "attributes")
+	if attributesNode == nil {
+		return attributes
+	}
+
+	for i := 0; i < int(attributesNode.ChildCount()); i++ {
+		attributes = append(attributes, attributesNode.Child(i).Content(sourceCode))
+	}
+
+	return attributes
+}
+
 // containsNodeType reports whether a node or any descendant has the requested
 // tree-sitter type, which is useful for avoiding symbols from recovered syntax.
 func containsNodeType(node *sitter.Node, nodeType string) bool {

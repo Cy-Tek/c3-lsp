@@ -53,5 +53,8 @@ func (p *Parser) nodeToDistinct(node *sitter.Node, currentModule *idx.Module, do
 		}
 	}
 
-	return *distinctBuilder.Build()
+	distinct := distinctBuilder.Build()
+	distinct.SetAttributes(directAttributes(node, sourceCode))
+
+	return *distinct
 }

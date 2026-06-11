@@ -44,8 +44,6 @@ enum_declaration: $ => seq(
 	),
 */
 func (p *Parser) nodeToEnum(node *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) idx.Enum {
-	// TODO parse attributes
-
 	baseType := ""
 	var enumerators []*idx.Enumerator
 	var associatedParameters []idx.Variable
@@ -138,6 +136,7 @@ func (p *Parser) nodeToEnum(node *sitter.Node, currentModule *idx.Module, docId 
 	)
 
 	enum.AddEnumerators(enumerators)
+	enum.SetAttributes(directAttributes(node, sourceCode))
 
 	return enum
 }

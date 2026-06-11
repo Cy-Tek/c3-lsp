@@ -23,7 +23,19 @@ func (ps UnitModules) DocId() string {
 }
 
 func (ps *UnitModules) ModuleIds() []string {
-	return ps.modules.Keys()
+	moduleIds := []string{}
+	for _, module := range ps.modules.Values() {
+		moduleIds = append(moduleIds, module.GetName())
+	}
+	return moduleIds
+}
+
+func moduleStorageKey(module *idx.Module) string {
+	if module.GetModuleDeclarationID() != "" {
+		return module.GetModuleDeclarationID()
+	}
+
+	return module.GetName()
 }
 
 func (ps *UnitModules) GetOrInitModule(moduleName string, docId *string, rootNode *sitter.Node, anonymousModuleName bool) *idx.Module {
@@ -46,6 +58,7 @@ func (ps *UnitModules) GetOrInitModule(moduleName string, docId *string, rootNod
 				rootNode.EndPoint(),
 			),
 		)
+		module.SetModuleDeclarationID(idx.NewModuleDeclarationID(*docId, moduleName, module.GetDocumentRange().Start))
 
 		ps.modules.Set(moduleName, module)
 	}
@@ -54,22 +67,23 @@ func (ps *UnitModules) GetOrInitModule(moduleName string, docId *string, rootNod
 }
 
 func (ps *UnitModules) UpdateOrInitModule(module *idx.Module, rootNode *sitter.Node) *idx.Module {
-	moduleName := module.GetName()
+	storageKey := moduleStorageKey(module)
 
-	existingModule, exists := ps.modules.Get(moduleName)
+	existingModule, exists := ps.modules.Get(storageKey)
 	if !exists {
-		ps.modules.Set(module.GetName(), module)
+		ps.modules.Set(storageKey, module)
 	} else {
 		// Update stored module
 		existingModule.SetAttributes(module.GetAttributes())
 		existingModule.SetGenericParameters(module.GenericParameters)
+		return existingModule
 	}
 
 	return module
 }
 
 func (ps *UnitModules) RegisterModule(symbol *idx.Module) {
-	ps.modules.Set(symbol.GetModule().GetName(), symbol)
+	ps.modules.Set(moduleStorageKey(symbol), symbol)
 }
 
 // MergeModule folds symbol declarations from module into an existing module
@@ -85,7 +99,7 @@ func (ps *UnitModules) MergeModule(module *idx.Module) *idx.Module {
 		return module
 	}
 
-	existingModule.AddImports(module.Imports)
+	existingModule.AddImportDeclarations(module.ImportDeclarations)
 	for _, variable := range module.Variables {
 		existingModule.AddVariable(variable)
 	}
@@ -127,6 +141,12 @@ func (ps *UnitModules) Get(moduleName string) *idx.Module {
 	mod, ok := ps.modules.Get(moduleName)
 	if ok {
 		return mod
+	}
+
+	for _, module := range ps.modules.Values() {
+		if module.GetName() == moduleName {
+			return module
+		}
 	}
 
 	return nil

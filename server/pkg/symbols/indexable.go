@@ -33,7 +33,11 @@ type Indexable interface {
 	GetDocumentRange() Range
 	GetModuleString() string
 	GetModule() ModulePath
+	GetModuleDeclarationID() string
 	IsSubModuleOf(parentModule ModulePath) bool
+	IsPrivate() bool
+	IsLocal() bool
+	IsVisibleFrom(currentModule *Module, requesterDoc string) bool
 
 	GetDocComment() *DocComment
 	GetHoverInfo() string
@@ -58,6 +62,7 @@ type BaseIndexable struct {
 	Name           string                      `json:"name"`
 	ModuleString   string                      `json:"module"`
 	Module         ModulePath                  `json:"-"` // Skip - will be reconstructed from moduleString
+	ModuleDeclID   string                      `json:"moduleDeclarationID,omitempty"`
 	DocumentURI    string                      `json:"documentURI"`
 	HasSourceCode_ bool                        `json:"hasSourceCode"`
 	IdRange        Range                       `json:"idRange"`
@@ -89,6 +94,25 @@ func (b *BaseIndexable) GetModuleString() string {
 
 func (b *BaseIndexable) GetModule() ModulePath {
 	return b.Module
+}
+
+// NewModuleDeclarationID returns the stable identity for one parsed C3 module
+// declaration fragment.
+//
+// C3 allows the same logical module name to be declared in multiple files, and
+// even more than once in a single file. @private visibility is based on the
+// logical module name, but @local visibility is based on this narrower
+// declaration fragment. The declaration start position distinguishes repeated
+// same-name module declarations within one document.
+func NewModuleDeclarationID(docId string, module string, declarationStart Position) string {
+	return fmt.Sprintf("%s:%s:%d:%d", docId, module, declarationStart.Line, declarationStart.Character)
+}
+
+// GetModuleDeclarationID returns the parsed module-declaration fragment that
+// owns this symbol. Symbols from the same `module ...;` declaration share an
+// ID, while same-name modules in another file or later in the same file do not.
+func (b *BaseIndexable) GetModuleDeclarationID() string {
+	return b.ModuleDeclID
 }
 
 func (b *BaseIndexable) IsSubModuleOf(module ModulePath) bool {
@@ -124,8 +148,42 @@ func (b *BaseIndexable) IsPrivate() bool {
 	return false
 }
 
+// IsLocal reports whether this declaration is restricted to its exact module
+// declaration fragment by C3's @local attribute.
+func (b *BaseIndexable) IsLocal() bool {
+	for _, attr := range b.Attributes {
+		if attr == "@local" {
+			return true
+		}
+	}
+	return false
+}
+
+// IsVisibleFrom applies declaration-level visibility for callers that already
+// proved the logical module is otherwise reachable.
+//
+// Public declarations remain visible. @private declarations are visible across
+// all fragments with the same logical module name. @local declarations are only
+// visible from the same parsed module declaration fragment.
+func (b *BaseIndexable) IsVisibleFrom(currentModule *Module, requesterDoc string) bool {
+	if b.IsLocal() {
+		return currentModule != nil && b.ModuleDeclID != "" && b.ModuleDeclID == currentModule.GetModuleDeclarationID()
+	}
+	if b.IsPrivate() {
+		return currentModule != nil && b.GetModuleString() == currentModule.GetModuleString()
+	}
+	return true
+}
+
 func (b *BaseIndexable) SetDocumentURI(docId string) {
 	b.DocumentURI = docId
+}
+
+// SetModuleDeclarationID retags the symbol with the parsed module declaration
+// that owns it. Parser and graph maintenance code use this when a symbol is
+// inserted into a module fragment or a document is renamed.
+func (b *BaseIndexable) SetModuleDeclarationID(moduleDeclarationID string) {
+	b.ModuleDeclID = moduleDeclarationID
 }
 
 func (b *BaseIndexable) GetDocComment() *DocComment {
@@ -178,6 +236,7 @@ func NewBaseIndexable(name string, module string, docId protocol.DocumentUri, id
 		Name:           name,
 		Module:         NewModulePathFromString(module),
 		ModuleString:   module,
+		ModuleDeclID:   "",
 		DocumentURI:    docId,
 		IdRange:        idRange,
 		DocRange:       docRange,
