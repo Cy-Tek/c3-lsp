@@ -72,7 +72,7 @@ type StdlibCache struct {
 	Modules       []*symbols.Module `json:"modules"`
 }
 
-const stdlibCacheFormatVersion = 4
+const stdlibCacheFormatVersion = 6
 
 // GetStdlibCachePath returns the path where stdlib cache files are stored
 func GetStdlibCachePath() (string, error) {
@@ -207,7 +207,7 @@ func BuildStdlibIndex(c3cLibPath string, version string) (*symbols_table.UnitMod
 			return nil, fmt.Errorf("could not read file %s: %w", filePath, err)
 		}
 
-		doc := document.NewDocumentFromString(filePath, string(content))
+		doc := document.NewDocumentFromString(filePath, declarationSurfaceSource(string(content)))
 		modules, pendingTypes := parser.ParseSymbols(&doc)
 
 		// Merge modules into parsedModules
@@ -245,6 +245,10 @@ func rehydrateCachedModule(module *symbols.Module) {
 	}
 	for _, constDef := range module.ConstDefs {
 		rehydrateBase(&constDef.BaseIndexable)
+		for _, constant := range constDef.GetConstants() {
+			rehydrateBase(&constant.BaseIndexable)
+		}
+		constDef.AddConstants(constDef.GetConstants())
 		module.Insert(constDef)
 	}
 	for _, fault := range module.Faults {

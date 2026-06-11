@@ -1,6 +1,7 @@
 package symbols
 
 import (
+	"encoding/json"
 	"fmt"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -19,6 +20,41 @@ type ConstDef struct {
 	// lookup can expose each constdef entry independently from the declaration.
 	constants []*ConstDefConstant
 	BaseIndexable
+}
+
+// constDefJSON is the stable cache representation for ConstDef. The runtime
+// fields stay unexported so callers must use the accessor methods, but stdlib
+// cache files still need to preserve the backing type and source-ordered
+// constants.
+type constDefJSON struct {
+	BaseIndexable
+	BaseType  string              `json:"baseType,omitempty"`
+	Constants []*ConstDefConstant `json:"constants,omitempty"`
+}
+
+// MarshalJSON preserves constdef internals that are intentionally unexported in
+// the runtime type, especially the member constants used by dot completion.
+func (c ConstDef) MarshalJSON() ([]byte, error) {
+	return json.Marshal(constDefJSON{
+		BaseIndexable: c.BaseIndexable,
+		BaseType:      c.baseType,
+		Constants:     c.constants,
+	})
+}
+
+// UnmarshalJSON restores the cached constdef declaration and rebuilds its child
+// list from the serialized constants.
+func (c *ConstDef) UnmarshalJSON(data []byte) error {
+	var cached constDefJSON
+	if err := json.Unmarshal(data, &cached); err != nil {
+		return err
+	}
+
+	c.BaseIndexable = cached.BaseIndexable
+	c.baseType = cached.BaseType
+	c.AddConstants(cached.Constants)
+
+	return nil
 }
 
 // NewConstDef creates a module-level constdef symbol.
@@ -109,6 +145,38 @@ type ConstDefConstant struct {
 	// diagnostics, and semantic-resolution work.
 	Value string
 	BaseIndexable
+}
+
+// constDefConstantJSON is the stable cache representation for one constdef
+// member. It preserves the owning constdef name so cached constants can still
+// resolve their parent declaration and fully qualified name.
+type constDefConstantJSON struct {
+	BaseIndexable
+	ConstDefName string `json:"constDefName,omitempty"`
+	Value        string `json:"value,omitempty"`
+}
+
+// MarshalJSON preserves the unexported owner name used by parent lookup.
+func (c ConstDefConstant) MarshalJSON() ([]byte, error) {
+	return json.Marshal(constDefConstantJSON{
+		BaseIndexable: c.BaseIndexable,
+		ConstDefName:  c.constDefName,
+		Value:         c.Value,
+	})
+}
+
+// UnmarshalJSON restores a cached constdef member.
+func (c *ConstDefConstant) UnmarshalJSON(data []byte) error {
+	var cached constDefConstantJSON
+	if err := json.Unmarshal(data, &cached); err != nil {
+		return err
+	}
+
+	c.BaseIndexable = cached.BaseIndexable
+	c.constDefName = cached.ConstDefName
+	c.Value = cached.Value
+
+	return nil
 }
 
 // GetConstDefName returns the declaration that owns this constant.
