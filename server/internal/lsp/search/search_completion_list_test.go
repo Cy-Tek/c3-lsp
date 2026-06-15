@@ -444,6 +444,243 @@ fn void Game.destroy(&self) {
 	t.Fatalf("completion %q was not found in %v", "Game.render", completionList)
 }
 
+func TestBuildCompletionList_self_member_prefix_inside_call_argument_keeps_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module ge2d;
+
+import sdl;
+
+struct Game {
+	bool is_running;
+	void* renderer;
+}
+
+fn void? Game.run(&self) {
+}
+
+fn void? Game.render(&self) {
+	sdl::renderClear(self.r|||)
+}`)
+	state.registerDoc("game.c3", source)
+	state.registerDoc(
+		"sdl.c3",
+		`module sdl;
+
+fn void renderClear(void* renderer) {}`,
+	)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "game.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "renderer", "Game.render", "Game.run")
+	assertCompletionKind(t, completionList, "renderer", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "Game.render", protocol.CompletionItemKindMethod)
+	assertCompletionKind(t, completionList, "Game.run", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_self_member_prefix_in_recovered_game_file_keeps_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module ge2d;
+
+import std::io;
+import std::math::vector;
+
+import sdl;
+import sdl_image;
+
+faultdef SDL_INIT_FAILED;
+faultdef SDL_WINDOW_CREATION_FAILED;
+faultdef SDL_RENDERER_CREATION_FAILED;
+
+const int FPS              = 60;
+const int MILLIS_PER_FRAME = 1000 / FPS;
+
+struct Game {
+	bool is_running;
+	int window_width;
+	int window_height;
+	uint millisecs_prev_frame;
+	sdl::Window* window;
+	sdl::Renderer* renderer;
+}
+
+fn void? Game.init(&self) {
+	if (sdl::init(sdl::INIT_EVERYTHING) != 0) {
+		logger::err("Failed to initialize SDL");
+		return SDL_INIT_FAILED~;
+	}
+	defer catch sdl::quit();
+
+	DisplayMode display_mode;
+	sdl::getCurrentDisplayMode(0, &display_mode);
+	self.window_width = display_mode.w;
+	self.window_height = display_mode.h;
+
+	self.window = sdl::createWindow(
+		"2d Game Engine",
+		sdl::WINDOWPOS_CENTERED_MASK,
+		sdl::WINDOWPOS_CENTERED_MASK,
+		self.window_width,
+		self.window_height,
+		(uint)sdl::WindowFlags.FULLSCREEN_DESKTOP
+	);
+	if (!self.window) {
+		logger::err("Failed to create window: %s", sdl::getError());
+		return SDL_WINDOW_CREATION_FAILED~;
+	}
+	defer catch sdl::destroyWindow(self.window);
+
+	self.renderer = sdl::createRenderer(
+		self.window,
+		-1,
+		(uint)(RendererFlags.ACCELERATED | RendererFlags.PRESENTVSYNC)
+	);
+	if (!self.renderer) {
+		logger::err("Failed to create renderer: %s", sdl::getError());
+		return SDL_RENDERER_CREATION_FAILED~;
+	}
+
+	self.is_running = true;
+	logger::log("Game initialized");
+}
+
+Vec2 player_position = { 10.0, 20.0 };
+Vec2 player_velocity = { 30.0, 5.0 };
+
+fn void? Game.setup(&self) {
+}
+
+fn void? Game.run(&self) {
+	while (self.is_running) {
+		self.process_input()!;
+		self.update()!;
+		self.render()!;
+	}
+}
+
+fn void? Game.process_input(&self) {
+	sdl::Event event;
+	while (sdl::pollEvent(&event)) {
+		switch (event.type) {
+			case EventType.QUIT:
+				logger::log("tried to quit");
+
+			case EventType.KEYDOWN:
+				if (event.key.keysym.sym == Keycode.ESCAPE) {
+					self.is_running = false;
+				} else {
+					logger::warn("Unrecognized key: %s", event.key.keysym.sym);
+				}
+
+			default:
+		}
+	}
+}
+
+fn void? Game.update(&self) {
+	uint time_to_wait = MILLIS_PER_FRAME - (sdl::getTicks() - self.millisecs_prev_frame);
+	if (time_to_wait > 0 && time_to_wait <= MILLIS_PER_FRAME) {
+		sdl::delay(time_to_wait);
+	}
+
+	double delta_time = (double)(sdl::getTicks() - self.millisecs_prev_frame) / 1000;
+	self.millisecs_prev_frame = sdl::getTicks();
+	player_position += player_velocity * (Vec2)delta_time;
+}
+
+fn void? Game.render(&self) {
+	sdl::setRenderDrawColor(self.renderer, 21, 21, 21, 255);
+	sdl::renderClear(self.renderer);
+	sdl::renderClear(self.r|||)
+
+	Surface* surface = sdl_image::load("./resources/images/tank-tiger-right.png");
+	if (!surface) {
+		logger::err("Failed to load image resource: %s", sdl_image::get_error());
+	}
+	defer sdl::freeSurface(surface);
+
+	Texture* texture = sdl::createTextureFromSurface(self.renderer, surface);
+	defer sdl::destroyTexture(texture);
+
+	sdl::renderCopy(
+		self.renderer,
+		texture,
+		null,
+		&&{ .x = (int)player_position.x, .y = (int)player_position.y, .w = 32, .h = 32 }
+	);
+
+	sdl::renderPresent(self.renderer);
+}
+
+fn void Game.destroy(&self) {
+	sdl::destroyRenderer(self.renderer);
+	sdl::destroyWindow(self.window);
+	sdl::quit();
+}`)
+	state.registerDoc("game.c3", source)
+	state.registerDoc("sdl.c3", `module sdl;
+typedef Window = void;
+typedef Renderer = void;
+typedef Texture = void;
+typedef Surface = void;
+enum WindowFlags { FULLSCREEN_DESKTOP }
+enum RendererFlags { ACCELERATED, PRESENTVSYNC }
+enum EventType { QUIT, KEYDOWN }
+enum Keycode { ESCAPE }
+struct DisplayMode { int w; int h; }
+struct Event { EventType type; KeyEvent key; }
+struct KeyEvent { KeySym keysym; }
+struct KeySym { Keycode sym; }
+fn int init(int flags) {}
+fn void quit() {}
+fn void getCurrentDisplayMode(int display, DisplayMode* mode) {}
+fn Window* createWindow(String title, int x, int y, int w, int h, uint flags) {}
+fn void destroyWindow(Window* window) {}
+fn Renderer* createRenderer(Window* window, int index, uint flags) {}
+fn void destroyRenderer(Renderer* renderer) {}
+fn String getError() {}
+fn bool pollEvent(Event* event) {}
+fn uint getTicks() {}
+fn void delay(uint ms) {}
+fn void setRenderDrawColor(Renderer* renderer, int r, int g, int b, int a) {}
+fn void renderClear(Renderer* renderer) {}
+fn void renderPresent(Renderer* renderer) {}
+fn void renderCopy(Renderer* renderer, Texture* texture, void* src, void* dst) {}
+fn Texture* createTextureFromSurface(Renderer* renderer, Surface* surface) {}
+fn void destroyTexture(Texture* texture) {}
+fn void freeSurface(Surface* surface) {}
+`)
+	state.registerDoc("sdl_image.c3", `module sdl_image;
+fn Surface* load(String path) {}
+fn String get_error() {}
+`)
+	state.registerDoc("logger.c3", `module ge2d::logger;
+fn void log(String message, args...) {}
+fn void warn(String message, args...) {}
+fn void err(String message, args...) {}
+`)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "game.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "renderer", "Game.render", "Game.run")
+	assertCompletionKind(t, completionList, "renderer", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "Game.render", protocol.CompletionItemKindMethod)
+	assertCompletionKind(t, completionList, "Game.run", protocol.CompletionItemKindMethod)
+}
+
 func TestBuildCompletionList_bare_dot_method_self_in_short_function_suggests_methods(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()

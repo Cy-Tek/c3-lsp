@@ -1293,12 +1293,16 @@ func (s *Search) BuildCompletionList(
 		receiverBeforeSymbol := previousAccessPath(symbolInPosition)
 		receiverIsSelf := receiverBeforeSymbol.IsSome() && receiverBeforeSymbol.Get().Text() == "self"
 
-		if bareDotCompletion && receiverBeforeSymbol.IsSome() && (ctx.CompletionTrigger == "." || receiverIsSelf) {
+		if receiverIsSelf {
 			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
-				if receiverIsSelf {
-					methodLookup = s.selfMethodCompletionLookupContext(doc, ctx.Position, state, lexicalReceiver.Get())
-				}
+				methodLookup = s.selfMethodCompletionLookupContext(doc, ctx.Position, state, lexicalReceiver.Get())
+			}
+		}
+
+		if prevIndexableOption.IsNone() && bareDotCompletion && receiverBeforeSymbol.IsSome() && ctx.CompletionTrigger == "." {
+			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
+				prevIndexableOption = lexicalReceiver
 			}
 		}
 
