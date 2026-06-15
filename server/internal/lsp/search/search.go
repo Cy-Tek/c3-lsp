@@ -101,6 +101,16 @@ func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParam
 		pos,
 	)
 
+	if moduleDeclaration := moduleDeclarationAtPosition(docURI, pos, state); moduleDeclaration.IsSome() {
+		return hoverForSymbol(moduleDeclaration.Get())
+	}
+	if moduleReference := modulePathReferenceAtPosition(search, pos, state); moduleReference.IsSome() {
+		return hoverForSymbol(moduleReference.Get())
+	}
+	if moduleReference := moduleTokenReferenceAtPosition(search, pos, doc.SourceCode.Text, state); moduleReference.IsSome() {
+		return hoverForSymbol(moduleReference.Get())
+	}
+
 	if c3.IsLanguageKeyword(search.Symbol()) {
 		return option.None[protocol.Hover]()
 	}
@@ -112,18 +122,41 @@ func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParam
 
 	foundSymbol := s.refineFoundSymbol(foundSymbolOption.Get(), doc, state, pos, FindDebugger{depth: 0})
 
-	// expected behaviour:
-	// hovering on variables: display variable type + any description
-	// hovering on functions: display function signature
-	// hovering on members: same as variable
-	hover := protocol.Hover{
+	return hoverForSymbol(foundSymbol)
+}
+
+// hoverForSymbol builds the protocol hover shared by normal symbol lookup and
+// syntax-level module references.
+//
+// All symbol implementations already expose their display form through
+// GetHoverInfo. Keeping hover construction in one helper lets module declaration
+// hovers and value hovers stay protocol-compatible while sharing the same
+// formatting path.
+func hoverForSymbol(foundSymbol symbols.Indexable) option.Option[protocol.Hover] {
+	return option.Some(protocol.Hover{
 		Contents: protocol.MarkupContent{
 			Kind:  protocol.MarkupKindMarkdown,
-			Value: foundSymbol.GetHoverInfo(),
+			Value: foundSymbol.GetHoverInfo() + hoverDocCommentMarkdown(foundSymbol),
 		},
+	})
+}
+
+// hoverDocCommentMarkdown formats a symbol's parsed C3 documentation for
+// protocol hovers. Symbols without a doc comment keep the historic one-line
+// hover text, while documented declarations append the same markdown body used
+// by completion and server-side hover responses.
+func hoverDocCommentMarkdown(foundSymbol symbols.Indexable) string {
+	docComment := foundSymbol.GetDocComment()
+	if docComment == nil {
+		return ""
 	}
 
-	return option.Some(hover)
+	rendered := docComment.DisplayBodyWithContracts()
+	if rendered == "" {
+		return ""
+	}
+
+	return "\n\n" + rendered
 }
 
 // Finds the closest selectedSymbol based on current scope.
@@ -370,32 +403,34 @@ func relativeLimitModuleCandidate(searchParams search_params.SearchParams) optio
 func (l *Search) findSymbolDeclarationInModule(searchParams search_params.SearchParams, moduleToSearch symbols.ModulePath, projState *project_state.ProjectState, debugger FindDebugger) SearchResult {
 	searchResult := NewSearchResult(searchParams.TrackTraversedModules())
 
-	for docId, modulesByDoc := range projState.GetAllUnitModules() {
-		//for _, scope := range modulesByDoc.GetLoadableModules(searchParams.ModulePathInCursor()) {
-		for _, scope := range modulesByDoc.GetLoadableModules(moduleToSearch) {
-			searchResult.TrackTraversedModule(scope.GetModuleString())
+	for _, moduleCandidate := range modulePathLookupCandidates(moduleToSearch) {
+		for docId, modulesByDoc := range projState.GetAllUnitModules() {
+			//for _, scope := range modulesByDoc.GetLoadableModules(searchParams.ModulePathInCursor()) {
+			for _, scope := range modulesByDoc.GetLoadableModules(moduleCandidate) {
+				searchResult.TrackTraversedModule(scope.GetModuleString())
 
-			//if scope.GetModuleString() != expectedModule { // TODO Ignore current doc we are comming from
-			//	continue
-			//}
+				//if scope.GetModuleString() != expectedModule { // TODO Ignore current doc we are comming from
+				//	continue
+				//}
 
-			if !searchParams.TrackTraversedModule(scope.GetModuleString()) {
-				continue
-			}
-			l.debug(fmt.Sprintf("findSymbolDeclarationInModule: search symbols in module \"%s\" file \"%s\"", scope.GetModuleString(), docId), debugger)
+				if !searchParams.TrackTraversedModule(scope.GetModuleString()) {
+					continue
+				}
+				l.debug(fmt.Sprintf("findSymbolDeclarationInModule: search symbols in module \"%s\" file \"%s\"", scope.GetModuleString(), docId), debugger)
 
-			sp := search_params.NewSearchParamsBuilder().
-				WithSymbolWord(searchParams.SymbolW()).
-				WithDocId(docId).
-				WithScopeMode(search_params.InModuleRoot).
-				WithTrackedModules(searchParams.TrackedModules()).
-				Build()
+				sp := search_params.NewSearchParamsBuilder().
+					WithSymbolWord(searchParams.SymbolW()).
+					WithDocId(docId).
+					WithScopeMode(search_params.InModuleRoot).
+					WithTrackedModules(searchParams.TrackedModules()).
+					Build()
 
-			symbolResult := l.findClosestSymbolDeclaration(
-				sp, projState, FindDebugger{depth: debugger.depth + 1})
-			l.debug(fmt.Sprintf("end searching symbols in module \"%s\" file \"%s\"", scope.GetModuleString(), docId), debugger)
-			if symbolResult.IsSome() {
-				return symbolResult
+				symbolResult := l.findClosestSymbolDeclaration(
+					sp, projState, FindDebugger{depth: debugger.depth + 1})
+				l.debug(fmt.Sprintf("end searching symbols in module \"%s\" file \"%s\"", scope.GetModuleString(), docId), debugger)
+				if symbolResult.IsSome() {
+					return symbolResult
+				}
 			}
 		}
 	}
@@ -411,35 +446,37 @@ func (l *Search) strictFindSymbolDeclarationInModule(searchParams search_params.
 		score      int
 	}{}
 
-	for docId, modulesByDoc := range projState.GetAllUnitModules() {
-		for _, scope := range modulesByDoc.GetLoadableModules(moduleToSearch) {
-			searchResult.TrackTraversedModule(scope.GetModuleString())
-			l.debug(fmt.Sprintf("strictFindSymbolDeclarationInModule: search symbols in module \"%s\" file \"%s\"", scope.GetModuleString(), docId), debugger)
+	for _, moduleCandidate := range modulePathLookupCandidates(moduleToSearch) {
+		for docId, modulesByDoc := range projState.GetAllUnitModules() {
+			for _, scope := range modulesByDoc.GetLoadableModules(moduleCandidate) {
+				searchResult.TrackTraversedModule(scope.GetModuleString())
+				l.debug(fmt.Sprintf("strictFindSymbolDeclarationInModule: search symbols in module \"%s\" file \"%s\"", scope.GetModuleString(), docId), debugger)
 
-			identifier, _ := findDeepFirst(
-				searchParams.Symbol(),
-				searchParams.SymbolPosition(),
-				scope,
-				0,
-				searchParams.IsLimitSearchInScope(),
-				search_params.InModuleRoot,
-			)
+				identifier, _ := findDeepFirst(
+					searchParams.Symbol(),
+					searchParams.SymbolPosition(),
+					scope,
+					0,
+					searchParams.IsLimitSearchInScope(),
+					search_params.InModuleRoot,
+				)
 
-			if identifier != nil {
-				if !visibleDeclaration(identifier, currentModule) {
-					continue
+				if identifier != nil {
+					if !visibleDeclaration(identifier, currentModule) {
+						continue
+					}
+					score := 2
+					if moduleCandidate.GetName() == scope.GetModule().GetName() {
+						score = 100
+					}
+
+					results = append(results, struct {
+						identifier symbols.Indexable
+						score      int
+					}{identifier: identifier, score: score})
+					//searchResult.Set(identifier)
+					//return searchResult
 				}
-				score := 2
-				if moduleToSearch.GetName() == scope.GetModule().GetName() {
-					score = 100
-				}
-
-				results = append(results, struct {
-					identifier symbols.Indexable
-					score      int
-				}{identifier: identifier, score: score})
-				//searchResult.Set(identifier)
-				//return searchResult
 			}
 		}
 	}

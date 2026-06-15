@@ -61,6 +61,52 @@ func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Posi
 	return (!containsModulePathSeparator && !containsChainSeparator) || (containsModulePathSeparator && !containsChainSeparator), sentence
 }
 
+// existingModuleSeparatorCompletionSentence returns a module-path sentence when
+// completion was triggered on either colon of an existing `::` separator.
+//
+// Whole-file probes and some clients ask for completion at the separator byte
+// already present in the document, not after the second colon. In that shape the
+// generic backward scanner sees only `module` or `module:`, which suggests the
+// module name instead of its members. This helper normalizes both colon
+// positions to `module::` so the regular module-member completion path can run.
+func existingModuleSeparatorCompletionSentence(source string, cursorPosition symbols.Position, completionTrigger string) (string, bool) {
+	if completionTrigger != ":" {
+		return "", false
+	}
+
+	cursorIndex := cursorPosition.IndexIn(source)
+	if cursorIndex < 0 || cursorIndex > len(source) {
+		return "", false
+	}
+
+	separatorStart := -1
+	if cursorIndex+1 < len(source) && source[cursorIndex] == ':' && source[cursorIndex+1] == ':' {
+		separatorStart = cursorIndex
+	} else if cursorIndex > 0 && cursorIndex < len(source) && source[cursorIndex-1] == ':' && source[cursorIndex] == ':' {
+		separatorStart = cursorIndex - 1
+	}
+	if separatorStart == -1 {
+		return "", false
+	}
+
+	start := separatorStart
+	for start > 0 {
+		r := rune(source[start-1])
+		if utils.IsAZ09_(r) || r == ':' {
+			start--
+			continue
+		}
+		break
+	}
+
+	sentence := source[start:separatorStart] + "::"
+	if !isModulePathCompletionSentence(sentence) || !strings.Contains(sentence, "::") {
+		return "", false
+	}
+
+	return sentence, true
+}
+
 // isModulePathCompletionSentence reports whether sentence contains only C3
 // identifier/module-path characters. The raw backward scanner starts on the
 // previous byte, so punctuation such as "(" or "," can otherwise become a fake
@@ -175,6 +221,216 @@ func isImportCompletionTargetPrefix(target string) bool {
 	return true
 }
 
+// shouldSuppressCompletionAtCursor reports whether completion should return no
+// items before attempting any symbol lookup.
+//
+// This is intentionally narrower than completionSymbolInPosition's punctuation
+// normalization. Parentheses and commas can still be meaningful expression
+// completion sites, while comments, strings, statement terminators, and suffix
+// operators are places where global keyword fallback creates noise instead of
+// useful suggestions.
+func shouldSuppressCompletionAtCursor(source string, cursorPosition symbols.Position) bool {
+	cursorIndex := cursorPosition.IndexIn(source)
+	if cursorIndex < 0 {
+		return true
+	}
+	if cursorIndex > len(source) {
+		cursorIndex = len(source)
+	}
+
+	if cursorIsInsideNonCode(source, cursorIndex) {
+		return true
+	}
+
+	return cursorFollowsNonSemanticCompletionPunctuation(source, cursorIndex)
+}
+
+// cursorIsInsideNonCode scans the source up to cursorIndex and reports whether
+// the cursor is inside a line comment, block comment, raw string, quoted string,
+// or character literal. Completion handlers use this lexical guard because the
+// parser can lose literal/comment node context while the user is editing
+// incomplete code.
+func cursorIsInsideNonCode(source string, cursorIndex int) bool {
+	if cursorStartsOrTouchesComment(source, cursorIndex) || cursorTouchesLiteralDelimiter(source, cursorIndex) {
+		return true
+	}
+
+	inLineComment := false
+	inBlockComment := false
+	inString := false
+	inRawString := false
+	inChar := false
+	escaped := false
+
+	for i := 0; i < cursorIndex; i++ {
+		ch := source[i]
+		next := byte(0)
+		if i+1 < cursorIndex {
+			next = source[i+1]
+		}
+
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			if (ch == '*' && next == '/') || (ch == '*' && next == '>') {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if inRawString {
+			if ch == '`' {
+				inRawString = false
+			}
+			continue
+		}
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if inChar {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '\'' {
+				inChar = false
+			}
+			continue
+		}
+
+		switch {
+		case ch == '/' && next == '/':
+			inLineComment = true
+			i++
+		case ch == '/' && next == '*':
+			inBlockComment = true
+			i++
+		case ch == '<' && next == '*':
+			inBlockComment = true
+			i++
+		case ch == '`':
+			inRawString = true
+		case ch == '"':
+			inString = true
+		case ch == '\'':
+			inChar = true
+		}
+	}
+
+	return inLineComment || inBlockComment || inRawString || inString || inChar
+}
+
+// cursorStartsOrTouchesComment handles completion requests at the comment
+// delimiter itself. The main lexical scan only sees bytes strictly before the
+// cursor, so a request on either slash of `//` or either byte of `/*` would
+// otherwise look like ordinary punctuation and fall through to global fallback.
+func cursorStartsOrTouchesComment(source string, cursorIndex int) bool {
+	if cursorIndex < 0 || cursorIndex > len(source) {
+		return false
+	}
+	if cursorIndex+1 < len(source) && source[cursorIndex] == '/' && (source[cursorIndex+1] == '/' || source[cursorIndex+1] == '*') {
+		return true
+	}
+	if cursorIndex+1 < len(source) && source[cursorIndex] == '<' && source[cursorIndex+1] == '*' {
+		return true
+	}
+	if cursorIndex+1 < len(source) && source[cursorIndex] == '*' && source[cursorIndex+1] == '>' {
+		return true
+	}
+	if cursorIndex > 0 && cursorIndex < len(source) && source[cursorIndex-1] == '/' && (source[cursorIndex] == '/' || source[cursorIndex] == '*') {
+		return true
+	}
+	if cursorIndex > 0 && cursorIndex < len(source) && source[cursorIndex-1] == '<' && source[cursorIndex] == '*' {
+		return true
+	}
+	if cursorIndex > 0 && cursorIndex < len(source) && source[cursorIndex-1] == '*' && source[cursorIndex] == '>' {
+		return true
+	}
+
+	return false
+}
+
+// cursorTouchesLiteralDelimiter treats completion on a string, raw string, or
+// character delimiter as a literal context. This closes the same boundary gap
+// as comment delimiter detection for clients that request completion before
+// the cursor has advanced into the literal body.
+func cursorTouchesLiteralDelimiter(source string, cursorIndex int) bool {
+	if cursorIndex < 0 || cursorIndex >= len(source) {
+		return false
+	}
+
+	switch source[cursorIndex] {
+	case '`', '"', '\'':
+		return true
+	default:
+		return false
+	}
+}
+
+// cursorFollowsNonSemanticCompletionPunctuation identifies cursor positions on
+// or just after punctuation that terminates or decorates an expression without
+// opening a useful completion context. It deliberately allows `.`, `:`, `@`,
+// `$`, commas, and parentheses because those are valid triggers for member,
+// module, attribute, macro, or expression completions elsewhere in this file.
+func cursorFollowsNonSemanticCompletionPunctuation(source string, cursorIndex int) bool {
+	if cursorIndex < 0 {
+		return false
+	}
+	if cursorIndex < len(source) && isNonSemanticCompletionPunctuation(source[cursorIndex]) {
+		return cursorAtNonSemanticCompletionPunctuation(source, cursorIndex)
+	}
+	if cursorIndex <= 0 {
+		return false
+	}
+
+	return isNonSemanticCompletionPunctuation(source[cursorIndex-1])
+}
+
+// isNonSemanticCompletionPunctuation reports whether ch is a token where
+// completion fallback should stay silent rather than offering globals.
+func isNonSemanticCompletionPunctuation(ch byte) bool {
+	return ch == ';' || ch == '!'
+}
+
+// cursorAtNonSemanticCompletionPunctuation decides whether a completion request
+// positioned before a terminator/operator is really on the punctuation token.
+// Prefix completions such as `Ab|||;` and member completions such as `c.|||;`
+// still need to work, while literal or expression-end positions such as
+// `1|||;` and `maybe()|||!` should stay silent.
+func cursorAtNonSemanticCompletionPunctuation(source string, cursorIndex int) bool {
+	if cursorIndex <= 0 {
+		return true
+	}
+
+	prev := source[cursorIndex-1]
+	return !isCompletionPrefixBoundary(prev)
+}
+
+// isCompletionPrefixBoundary reports whether a byte immediately before a
+// punctuation token can still be part of a meaningful completion prefix.
+func isCompletionPrefixBoundary(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$' || ch == '@' || ch == '.' || ch == ':'
+}
+
 // recoverDotTriggerAccessPath builds a synthetic chain context when the completion
 // request was triggered by "." and the client reports the cursor before the dot
 // is inserted in the document text.
@@ -187,7 +443,7 @@ func recoverDotTriggerAccessPath(
 	symbolInPosition sourcecode.Word,
 	completionTrigger string,
 ) sourcecode.Word {
-	if completionTrigger != "." || symbolInPosition.IsSeparator() || symbolInPosition.HasAccessPath() || symbolInPosition.Text() == "" {
+	if completionTrigger != "." || symbolInPosition.IsSeparator() || symbolInPosition.Text() == "" {
 		return symbolInPosition
 	}
 
@@ -199,7 +455,7 @@ func recoverDotTriggerAccessPath(
 		end.Character,
 	)
 
-	return sourcecode.NewWordBuilder(".", dotRange).WithAccessPath([]sourcecode.Word{symbolInPosition}).Build()
+	return sourcecode.NewWordBuilder(".", dotRange).WithAccessPath(symbolInPosition.GetFullAccessPath()).Build()
 }
 
 // completionSymbolInPosition returns the symbol prefix used for completion.
@@ -415,6 +671,7 @@ func methodCompletionReplacementRange(symbolToSearch sourcecode.Word) protocol.R
 // completions from either trie-backed or scoped method lookup.
 func completionItemForMethod(fn *symbols.Function, replacementRange protocol.Range) protocol.CompletionItem {
 	item := completionItemForIndexable(fn)
+	item.FilterText = cast.ToPtr(fn.GetMethodName())
 	item.TextEdit = protocol.TextEdit{
 		NewText: fn.GetMethodName(),
 		Range:   replacementRange,
@@ -650,6 +907,7 @@ func (s *Search) buildScopedMethodCompletionsWithContext(
 ) []protocol.CompletionItem {
 	var items []protocol.CompletionItem
 	seen := make(map[string]bool)
+	seenLabels := make(map[string]bool)
 
 	replacementRange := methodCompletionReplacementRange(symbolToSearch)
 	prefix := ""
@@ -659,7 +917,7 @@ func (s *Search) buildScopedMethodCompletionsWithContext(
 
 	for _, receiver := range methodReceiverQueryNames(parentType) {
 		for _, fn := range lookupContext.receiverMethods(receiver, prefix) {
-			if seen[fn.GetFQN()] {
+			if seen[fn.GetFQN()] || seenLabels[fn.GetName()] {
 				continue
 			}
 
@@ -680,6 +938,7 @@ func (s *Search) buildScopedMethodCompletionsWithContext(
 			}
 
 			seen[fn.GetFQN()] = true
+			seenLabels[fn.GetName()] = true
 			items = append(items, completionItemForMethod(fn, replacementRange))
 		}
 	}
@@ -722,6 +981,26 @@ func methodReceiverMatchesType(fn *symbols.Function, parentType symbols.Indexabl
 	return functionModule.IsImplicitlyImported(parentModule)
 }
 
+// syntheticBuiltinMethodsAlreadyIncluded reports whether receiver methods for a
+// source-less built-in shell were already contributed while walking through an
+// inline typedef/distinct. This preserves alias-specific method suggestions for
+// normal inline typedefs, but avoids duplicating methods when `String` resolves
+// to a synthetic member-only shell with the same receiver name.
+func syntheticBuiltinMethodsAlreadyIncluded(items []protocol.CompletionItem, parentType symbols.Indexable) bool {
+	if parentType.HasSourceCode() || !indexableHasBuiltinLen(parentType) {
+		return false
+	}
+
+	methodLabelPrefix := parentType.GetName() + "."
+	for _, item := range items {
+		if strings.HasPrefix(item.Label, methodLabelPrefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // buildLexicalBareDotCompletionItems returns member/method completions for a
 // receiver recovered from raw text when the parser collapses an incomplete
 // `receiver.` expression.
@@ -731,7 +1010,7 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	state *l.ProjectState,
 	symbolInPosition sourcecode.Word,
 ) []protocol.CompletionItem {
-	lexicalReceiver := s.lexicalReceiverIndexableForBareAccess(doc, position, state, symbolInPosition)
+	lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, position, state, symbolInPosition)
 	if lexicalReceiver.IsNone() {
 		return nil
 	}
@@ -745,14 +1024,26 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 
 	switch typedParent := parentType.(type) {
 	case *symbols.Def:
+		if indexableHasBuiltinLen(typedParent) {
+			member := syntheticLenMember(typedParent.GetModuleString(), doc.URI)
+			items = append(items, completionItemForIndexable(&member))
+		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	case *symbols.Interface:
 		for _, child := range typedParent.Children() {
 			items = append(items, completionItemForIndexable(child))
 		}
 	case *symbols.Struct:
+		hasLenMember := false
 		for _, member := range typedParent.GetMembers() {
+			if member.GetName() == "len" {
+				hasLenMember = true
+			}
 			items = append(items, completionItemForIndexable(member))
+		}
+		if !hasLenMember && indexableHasBuiltinLen(typedParent) {
+			member := syntheticLenMember(typedParent.GetModuleString(), doc.URI)
+			items = append(items, completionItemForIndexable(&member))
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	case *symbols.Bitstruct:
@@ -902,6 +1193,9 @@ func (s *Search) BuildCompletionList(
 	if doc.SourceCode.PositionIsPastLastLine(ctx.Position) {
 		return []protocol.CompletionItem{}
 	}
+	if shouldSuppressCompletionAtCursor(doc.SourceCode.Text, ctx.Position) {
+		return []protocol.CompletionItem{}
+	}
 
 	symbolInPosition := completionSymbolInPosition(doc, ctx.Position, state.GetUnitModulesByDoc(doc.URI))
 
@@ -951,7 +1245,11 @@ func (s *Search) BuildCompletionList(
 	// metadata; avoid reclassifying it by scanning raw text around the cursor.
 	isCompletingModulePath := false
 	possibleModulePath := ""
-	if !(symbolInPosition.Text() == "." && symbolInPosition.HasAccessPath()) {
+	if existingModuleSentence, ok := existingModuleSeparatorCompletionSentence(doc.SourceCode.Text, ctx.Position, ctx.CompletionTrigger); ok {
+		isCompletingModulePath = true
+		possibleModulePath = existingModuleSentence
+		symbolInPosition = emptyCompletionWord(ctx.Position)
+	} else if !(symbolInPosition.Text() == "." && symbolInPosition.HasAccessPath()) {
 		isCompletingModulePath, possibleModulePath = isCompletingAModulePath(doc, ctx.Position)
 	}
 
@@ -978,6 +1276,7 @@ func (s *Search) BuildCompletionList(
 		// Is writing a symbol child of a parent one.
 		// We need to limit the search to subtypes of parent token
 		// Let's find parent token
+		items = nil
 
 		var methodLookup *methodCompletionLookupContext
 		var searchParams sp.SearchParams
@@ -990,7 +1289,7 @@ func (s *Search) BuildCompletionList(
 		receiverIsSelf := receiverBeforeSymbol.IsSome() && receiverBeforeSymbol.Get().Text() == "self"
 
 		if bareDotCompletion && receiverBeforeSymbol.IsSome() && (ctx.CompletionTrigger == "." || receiverIsSelf) {
-			if lexicalReceiver := s.lexicalReceiverIndexableForBareAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
+			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
 				if receiverIsSelf {
 					methodLookup = s.selfMethodCompletionLookupContext(doc, ctx.Position, state, lexicalReceiver.Get())
@@ -1054,6 +1353,15 @@ func (s *Search) BuildCompletionList(
 
 		items = append(items, initialItems...)
 
+		if prevIndexableOption.IsNone() && !bareDotCompletion && receiverBeforeSymbol.IsSome() {
+			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
+				prevIndexableOption = lexicalReceiver
+				if receiverIsSelf {
+					methodLookup = s.selfMethodCompletionLookupContext(doc, ctx.Position, state, lexicalReceiver.Get())
+				}
+			}
+		}
+
 		if prevIndexableOption.IsNone() {
 			return items
 		}
@@ -1070,6 +1378,12 @@ func (s *Search) BuildCompletionList(
 			// name. Bare-dot lexical recovery may resolve directly to the typedef, so
 			// offer its scoped receiver methods here instead of falling through to an
 			// empty member list.
+			if indexableHasBuiltinLen(prevIndexable) {
+				member := syntheticLenMember(prevIndexable.GetModuleString(), doc.URI)
+				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
+					items = append(items, completionItemForIndexable(&member))
+				}
+			}
 			if methodsReadable {
 				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, prevIndexable, filterMembers, symbolInPosition)...)
 			}
@@ -1090,15 +1404,25 @@ func (s *Search) BuildCompletionList(
 			// check for distinct procedence here either.
 			// TODO: Actually, maybe we should check for NOT membersReadable if it is
 			// impossible to access Struct.member as a type.
+			hasLenMember := false
 			for _, member := range strukt.GetMembers() {
+				if member.GetName() == "len" {
+					hasLenMember = true
+				}
 				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
 					items = append(items, completionItemForIndexable(member))
+				}
+			}
+			if !hasLenMember && indexableHasBuiltinLen(strukt) {
+				member := syntheticLenMember(strukt.GetModuleString(), doc.URI)
+				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
+					items = append(items, completionItemForIndexable(&member))
 				}
 			}
 
 			// If this struct was the base type of a non-inline distinct variable,
 			// do not suggest its methods, as they cannot be accessed
-			if methodsReadable {
+			if methodsReadable && !syntheticBuiltinMethodsAlreadyIncluded(items, strukt) {
 				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, strukt, filterMembers, symbolInPosition)...)
 			}
 
@@ -1909,6 +2233,7 @@ func (s *Search) findParentTypeWithCompletions(
 		}
 
 		if isDistinct || !isInspectable(prevIndexable) {
+			symbolsHierarchy = appendResolutionContext(symbolsHierarchy, prevIndexable)
 			prevIndexable = s.resolve(prevIndexable, searchParams.DocId().Get(), searchParams.ModuleInCursor(), state, symbolsHierarchy, debugger)
 			if prevIndexable == nil {
 				// No point in trying to complete methods / members when the resolved type is not
@@ -1917,7 +2242,7 @@ func (s *Search) findParentTypeWithCompletions(
 			}
 
 			// Important for generic type resolution above
-			symbolsHierarchy = append(symbolsHierarchy, prevIndexable)
+			symbolsHierarchy = appendResolutionContext(symbolsHierarchy, prevIndexable)
 		} else {
 			// Hit a concrete, inspectable type to analyze, let's proceed.
 			break

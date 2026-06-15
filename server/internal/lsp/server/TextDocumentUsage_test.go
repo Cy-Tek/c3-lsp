@@ -56,7 +56,10 @@ fn void setup()
 	require.NoError(t, err)
 
 	matches := 0
-	for _, item := range completions.([]protocol.CompletionItem) {
+	completionList, ok := completions.(protocol.CompletionList)
+	require.True(t, ok, "completion response should be a CompletionList, got %T", completions)
+	assert.True(t, completionList.IsIncomplete)
+	for _, item := range completionList.Items {
 		if item.Label == "color_buffer" {
 			matches++
 		}

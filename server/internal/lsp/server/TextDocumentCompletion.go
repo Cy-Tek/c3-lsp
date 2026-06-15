@@ -7,8 +7,13 @@ import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
 
-// Support "Completion"
-// Returns: []CompletionItem | CompletionList | nil
+// TextDocumentCompletion returns C3 completions as an incomplete LSP completion
+// list so clients re-query while the user keeps typing.
+//
+// C3 method labels include receiver context such as `Game.run`, while their
+// replacement text is the bare member name `run`. Marking the list incomplete
+// prevents clients from freezing an initial `game.` result and relying only on
+// stale client-side filtering for later prefixes such as `game.ru`.
 func (h *Server) TextDocumentCompletion(context *glsp.Context, params *protocol.CompletionParams) (any, error) {
 	unlockState := h.state.LockRead()
 	defer unlockState()
@@ -26,5 +31,8 @@ func (h *Server) TextDocumentCompletion(context *glsp.Context, params *protocol.
 		cursorContext,
 		h.state,
 	)
-	return suggestions, nil
+	return protocol.CompletionList{
+		IsIncomplete: true,
+		Items:        suggestions,
+	}, nil
 }

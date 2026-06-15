@@ -43,7 +43,7 @@ bitstruct WindowFlags : ulong
 fn void main()
 {
 	WindowFlags flags = { .bor|||derless };
-}`)
+	}`)
 	state.registerDoc("app.c3", source)
 
 	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
@@ -138,7 +138,7 @@ fn void ColorBuffer.clear_color(&self, uint color) {
 	foreach (&pixel : self.entries) {
 		*pi|||xel = color;
 	}
-}`)
+	}`)
 	state.registerDoc("app.c3", source)
 
 	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
@@ -149,6 +149,524 @@ fn void ColorBuffer.clear_color(&self, uint color) {
 	assert.Equal(t, "pixel", variable.GetName())
 	assert.Equal(t, "uint*", variable.GetType().String())
 	assert.Equal(t, idx.NewRange(6, 11, 6, 16), variable.GetIdRange())
+}
+
+func TestFindSymbolDeclarationInWorkspace_genericMethodChainResolvesReturnedMember(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"list.c3",
+		`module std::collections::list <Type>;
+
+struct List
+{
+	Type* entries;
+}
+
+fn Type? List.last(&self) {}
+`,
+	)
+
+	source, position := parseBodyWithCursor(`module app;
+import std::collections::list;
+
+struct Token
+{
+	int pos;
+	int len;
+}
+
+fn void parse()
+{
+	List{Token} contract_tokens;
+	contract_tokens.last().le|||n;
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "generic method return member should resolve without panicking")
+	member, ok := symbolOption.Get().(*idx.StructMember)
+	require.True(t, ok, "expected Token.len struct member, got %T", symbolOption.Get())
+	assert.Equal(t, "len", member.GetName())
+	assert.Equal(t, findNthRange(source, "len", 1), member.GetIdRange())
+}
+
+func TestFindSymbolDeclarationInWorkspace_nestedStructMemberAndMethodChains(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	sourceWithCursors := `module app;
+
+struct Lexer
+{
+	String buffer;
+}
+
+struct ContractLexer
+{
+	Lexer lexer;
+	String description;
+}
+
+fn void ContractLexer.init(&self, String contract) {}
+
+fn void parse()
+{
+	ContractLexer cl;
+	cl.in|||it("value");
+	cl.lexer.bu@@@ffer;
+	cl.de###scription;
+}`
+	source, initPosition := parseBodyWithCursor(sourceWithCursors)
+	bufferSource, bufferPosition := parseBodyWithCursor(strings.Replace(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", "|||", 1))
+	descriptionSource, descriptionPosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", ""), "###", "|||", 1))
+	source = strings.ReplaceAll(strings.ReplaceAll(source, "@@@", ""), "###", "")
+	require.Equal(t, source, strings.ReplaceAll(bufferSource, "###", ""))
+	require.Equal(t, source, descriptionSource)
+	state.registerDoc("app.c3", source)
+
+	initSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", initPosition, &state.state)
+	require.True(t, initSymbol.IsSome(), "receiver method should resolve")
+	assert.Equal(t, "ContractLexer.init", initSymbol.Get().GetName())
+
+	bufferSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", bufferPosition, &state.state)
+	require.True(t, bufferSymbol.IsSome(), "nested struct member should resolve")
+	assert.Equal(t, "buffer", bufferSymbol.Get().GetName())
+
+	descriptionSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", descriptionPosition, &state.state)
+	require.True(t, descriptionSymbol.IsSome(), "direct receiver member should resolve")
+	assert.Equal(t, "description", descriptionSymbol.Get().GetName())
+}
+
+func TestFindSymbolDeclarationInWorkspace_builtinStringLenMember(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	source, position := parseBodyWithCursor(`module app;
+
+struct Lexer
+{
+	String buffer;
+}
+
+fn void parse()
+{
+	Lexer lexer;
+	lexer.buffer.le|||n;
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "String.len should resolve as a semantic member")
+	member, ok := symbolOption.Get().(*idx.StructMember)
+	require.True(t, ok, "expected synthetic len member, got %T", symbolOption.Get())
+	assert.Equal(t, "len", member.GetName())
+	assert.Equal(t, "usz", member.GetType().String())
+	assert.False(t, member.HasSourceCode(), "synthetic builtin member should not claim a source location")
+}
+
+func TestFindSymbolDeclarationInWorkspace_builtinStringLenWithIndexedStringType(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("string.c3", `module std::core;
+
+struct String
+{
+	char* ptr;
+}
+
+fn bool String.contains(String self, char c) {}`)
+
+	source, position := parseBodyWithCursor(`module app;
+
+struct Lexer
+{
+	String buffer;
+}
+
+fn void parse()
+{
+	Lexer lexer;
+	lexer.buffer.le|||n;
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "String.len should resolve even when String has indexed methods")
+	member, ok := symbolOption.Get().(*idx.StructMember)
+	require.True(t, ok, "expected synthetic len member, got %T", symbolOption.Get())
+	assert.Equal(t, "len", member.GetName())
+	assert.Equal(t, "usz", member.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_builtinStringLenThroughNestedIndexedMembers(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("string.c3", `module std::core;
+
+typedef String = inline char[];
+fn bool String.contains(String self, char c) {}`)
+
+	state.registerDoc("lexer.c3", `module lexer;
+
+struct Lexer
+{
+	String buffer;
+}
+
+struct ContractLexer
+{
+	Lexer lexer;
+}
+`)
+
+	source, position := parseBodyWithCursor(`module app;
+import lexer;
+
+fn void parse()
+{
+	ContractLexer cl;
+	int first_at_index = total_inner_len - cl.lexer.buffer.le|||n;
+	}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "nested ContractLexer.lexer.buffer.len should resolve")
+	member, ok := symbolOption.Get().(*idx.StructMember)
+	require.True(t, ok, "expected synthetic len member, got %T", symbolOption.Get())
+	assert.Equal(t, "len", member.GetName())
+	assert.Equal(t, "usz", member.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_anonymousUnionSubstructMembers(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	sourceWithCursors := `module app;
+
+alias NodeArray = Node*[];
+
+struct Node {}
+
+struct TypeExpr
+{
+	TypeKind kind;
+	union
+	{
+		struct unresolved
+		{
+			StringID name;
+		}
+
+		struct generic
+		{
+			Node*[] params;
+		}
+
+		struct func
+		{
+			NodeArray params;
+		}
+	}
+}
+
+fn void parse()
+{
+	TypeExpr* type_target;
+	type_target.generic.par|||ams.le$$$n;
+
+	TypeExpr* type_base;
+	type_base.unresolved.na@@@me;
+
+	TypeExpr* fn_ptr_type;
+	fn_ptr_type.func.params.le###n;
+}`
+	source, genericParamsPosition := parseBodyWithCursor(sourceWithCursors)
+	genericParamsLenSource, genericParamsLenPosition := parseBodyWithCursor(strings.Replace(strings.Replace(sourceWithCursors, "|||", "", 1), "$$$", "|||", 1))
+	unresolvedNameSource, unresolvedNamePosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "$$$", ""), "@@@", "|||", 1))
+	funcParamsLenSource, funcParamsLenPosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "$$$", ""), "@@@", ""), "###", "|||", 1))
+	source = strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(source, "$$$", ""), "@@@", ""), "###", "")
+	require.Equal(t, source, strings.ReplaceAll(strings.ReplaceAll(unresolvedNameSource, "$$$", ""), "###", ""))
+	require.Equal(t, source, strings.ReplaceAll(strings.ReplaceAll(genericParamsLenSource, "@@@", ""), "###", ""))
+	require.Equal(t, source, funcParamsLenSource)
+	state.registerDoc("app.c3", source)
+
+	genericParamsSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", genericParamsPosition, &state.state)
+	require.True(t, genericParamsSymbol.IsSome(), "TypeExpr.generic.params should resolve")
+	assert.Equal(t, "params", genericParamsSymbol.Get().GetName())
+
+	genericParamsLenSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", genericParamsLenPosition, &state.state)
+	require.True(t, genericParamsLenSymbol.IsSome(), "TypeExpr.generic.params.len should resolve")
+	assert.Equal(t, "len", genericParamsLenSymbol.Get().GetName())
+
+	unresolvedNameSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", unresolvedNamePosition, &state.state)
+	require.True(t, unresolvedNameSymbol.IsSome(), "TypeExpr.unresolved.name should resolve")
+	assert.Equal(t, "name", unresolvedNameSymbol.Get().GetName())
+
+	funcParamsLenSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", funcParamsLenPosition, &state.state)
+	require.True(t, funcParamsLenSymbol.IsSome(), "TypeExpr.func.params.len should resolve")
+	assert.Equal(t, "len", funcParamsLenSymbol.Get().GetName())
+}
+
+func TestFindSymbolDeclarationInWorkspace_moduleQualifiedProjectHelpers(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc(
+		"parser.c3",
+		`module parser::parser;
+
+fn ParseResult parse(Workspace* ws, String name, String source) {}
+`,
+	)
+	state.registerDoc(
+		"parser_tests.c3",
+		`module parser_tests;
+
+fn int count_kind(ModuleSection* section, NodeKind kind) {}
+macro Attribute* @attr(AliasDecl* decl, int index) {}
+`,
+	)
+
+	source, parsePosition := parseBodyWithCursor(`module decl_tests @test;
+import parser::parser;
+import parser_tests;
+
+fn void alias_declarations_parse()
+{
+	parser::pa|||rse(null, "name", "");
+	parser_tests::count_kind(null, 0);
+	parser_tests::@attr(null, 0);
+}`)
+	state.registerDoc("app.c3", source)
+
+	parseSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", parsePosition, &state.state)
+	require.True(t, parseSymbol.IsSome(), "module-qualified parser::parse should resolve")
+	assert.Equal(t, "parse", parseSymbol.Get().GetName())
+
+	countKindSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", buildPosition(8, 17), &state.state)
+	require.True(t, countKindSymbol.IsSome(), "imported parser_tests::count_kind should resolve")
+	assert.Equal(t, "count_kind", countKindSymbol.Get().GetName())
+
+	attrSymbol := search.FindSymbolDeclarationInWorkspace("app.c3", buildPosition(9, 17), &state.state)
+	require.True(t, attrSymbol.IsSome(), "imported parser_tests::@attr should resolve")
+	assert.Equal(t, "@attr", attrSymbol.Get().GetName())
+}
+
+func TestFindSymbolDeclarationInWorkspace_importedImplicitEnumMembers(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("lexer.c3", `module lexer;
+
+enum TokenKind : ushort
+{
+	IDENT,
+	RETURN,
+}
+
+struct Token
+{
+	TokenKind kind;
+}`)
+
+	source, returnPosition := parseBodyWithCursor(`module parser::decl;
+import lexer;
+
+fn void parse(Token next)
+{
+	if (next.kind == RET|||URN) {}
+	if (next.kind == IDENT) {}
+}`)
+	identSource, identPosition := parseBodyWithCursor(strings.Replace(source, "IDENT", "IDE|||NT", 1))
+	source = strings.Replace(source, "|||", "", 1)
+	require.Equal(t, source, identSource)
+	state.registerDoc("decl.c3", source)
+
+	returnSymbol := search.FindSymbolDeclarationInWorkspace("decl.c3", returnPosition, &state.state)
+	require.True(t, returnSymbol.IsSome(), "imported enum member RETURN should resolve implicitly")
+	require.IsType(t, &idx.Enumerator{}, returnSymbol.Get())
+	assert.Equal(t, "RETURN", returnSymbol.Get().GetName())
+
+	identSymbol := search.FindSymbolDeclarationInWorkspace("decl.c3", identPosition, &state.state)
+	require.True(t, identSymbol.IsSome(), "imported enum member IDENT should resolve implicitly")
+	require.IsType(t, &idx.Enumerator{}, identSymbol.Get())
+	assert.Equal(t, "IDENT", identSymbol.Get().GetName())
+}
+
+func TestFindSymbolDeclarationInWorkspace_stdCoreTestModuleAlias(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"test.c3",
+		`module std::core::test;
+
+macro void eq(left, right) {}
+macro void ne(left, right) {}
+`,
+	)
+	source, position := parseBodyWithCursor(`module decl_tests @test;
+
+fn void parse()
+{
+	test::e|||q(1, 1);
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbol := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbol.IsSome(), "test::eq should resolve through std::core::test")
+	assert.Equal(t, "eq", symbol.Get().GetName())
+}
+
+func TestFindSymbolDeclarationInWorkspace_stdCoreTestModuleTokenAlias(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"test.c3",
+		`module std::core::test;
+
+macro void eq(left, right) {}
+macro void ne(left, right) {}
+`,
+	)
+	source, position := parseBodyWithCursor(`module decl_tests @test;
+
+fn void parse()
+{
+	te|||st::eq(1, 1);
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbol := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbol.IsSome(), "test token should resolve through std::core::test")
+	assert.Equal(t, "std::core::test", symbol.Get().GetName())
+}
+
+func TestFindSymbolDeclarationInWorkspace_stdCoreMemAllocAlias(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"alloc.c3",
+		`module std::core::mem::alloc;
+
+macro clone_slice(Allocator allocator, slice) {}
+`,
+	)
+	source, position := parseBodyWithCursor(`module app;
+
+fn void parse()
+{
+	alloc::clone_sl|||ice(mem, data);
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbol := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbol.IsSome(), "alloc::clone_slice should resolve through std::core::mem::alloc")
+	assert.Equal(t, "clone_slice", symbol.Get().GetName())
+}
+
+func TestFindSymbolDeclarationInWorkspace_moduleNamespacePrefix(t *testing.T) {
+	tests := []struct {
+		name     string
+		source   string
+		expected string
+	}{
+		{
+			name: "std root namespace",
+			source: `module app;
+
+import st|||d::collections::list;
+`,
+			expected: "std",
+		},
+		{
+			name: "std collections namespace",
+			source: `module app;
+
+import std::collect|||ions::list;
+`,
+			expected: "std::collections",
+		},
+	}
+
+	search := NewSearchWithoutLog()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := NewTestState()
+			state.registerDoc("list.c3", `module std::collections::list <Type>;`)
+			source, position := parseBodyWithCursor(tt.source)
+			state.registerDoc("app.c3", source)
+
+			symbol := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+			require.True(t, symbol.IsSome(), "namespace prefix should resolve through an indexed child module")
+			assert.Equal(t, tt.expected, symbol.Get().GetName())
+			assert.True(t, symbol.Get().HasSourceCode(), "namespace prefix should be backed by the child module location")
+		})
+	}
+}
+
+func TestFindSymbolDeclarationInWorkspace_nodeAsTypeExprNarrowsReturnType(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"ast.c3",
+		`module parser::ast;
+
+enum NodeKind
+{
+	TYPE_EXPR,
+	VAR_DECL,
+}
+
+struct TypeExpr
+{
+	Unresolved unresolved;
+}
+
+struct Unresolved
+{
+	StringID name;
+}
+
+struct Node
+{
+	TypeExpr type_expr;
+	VarDecl var_decl;
+}
+
+struct VarDecl
+{
+	Node* type;
+}
+
+macro Node.as(&self, NodeKind $kind) {}
+`,
+	)
+	source, position := parseBodyWithCursor(`module parser::decl;
+import parser::ast;
+
+fn void parse(VarDecl* decl)
+{
+	decl.type.as(TYPE_EXPR).unresolved.na|||me;
+}`)
+	state.registerDoc("decl.c3", source)
+
+	symbol := search.FindSymbolDeclarationInWorkspace("decl.c3", position, &state.state)
+
+	require.True(t, symbol.IsSome(), "Node.as(TYPE_EXPR) should narrow to TypeExpr before resolving unresolved.name")
+	require.IsType(t, &idx.StructMember{}, symbol.Get())
+	assert.Equal(t, "name", symbol.Get().GetName())
 }
 
 func TestFindSymbolDeclarationInWorkspace_optional_try_alias_has_unwrapped_type(t *testing.T) {
@@ -359,6 +877,34 @@ fn void test()
 	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
 	assert.Equal(t, "byte", variable.GetName())
 	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optional_try_alias_from_while_call_has_return_type(t *testing.T) {
+	symbolOption := SearchUnderCursor_ClosestDecl(`module app;
+
+struct Token
+{
+	int kind;
+}
+
+struct Lexer {}
+
+fn Token? Lexer.next(&self) {}
+
+fn void test()
+{
+	Lexer lexer;
+	while (try next = lexer.next())
+	{
+		nex|||t;
+	}
+}`)
+
+	require.True(t, symbolOption.IsSome(), "while try alias should resolve")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "next", variable.GetName())
+	assert.Equal(t, "Token", variable.GetType().String())
 }
 
 func TestFindSymbolDeclarationInWorkspace_optional_chained_try_aliases_have_unwrapped_types(t *testing.T) {

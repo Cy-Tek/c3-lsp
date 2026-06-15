@@ -117,7 +117,7 @@ func TestProjectState_FindHoverInformation_resolves_current_submodule_path_witho
 	require.False(t, hover.IsNone(), "Hover should be found")
 	assert.Equal(t, protocol.MarkupContent{
 		Kind:  protocol.MarkupKindMarkdown,
-		Value: "fn void init()",
+		Value: "fn void init()\n\n### Documentation\n\nInitializes SDL.",
 	}, hover.Get().Contents)
 }
 

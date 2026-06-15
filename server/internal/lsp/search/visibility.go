@@ -100,15 +100,8 @@ func modulePathReferenceAtPosition(searchParams search_params.SearchParams, posi
 
 		candidateNames := modulePathReferenceCandidates(literalParts, resolvedModulePath, index, currentModule)
 		for _, moduleName := range candidateNames {
-			for _, module := range state.GetCanonicalModules(preferredDoc) {
-				if module.GetName() != moduleName {
-					continue
-				}
-				if !moduleVisibleFromCompletionScope(module, currentModule) {
-					continue
-				}
-
-				return option.Some[symbols.Indexable](module)
+			if module := visibleModuleOrNamespace(moduleName, preferredDoc, currentModule, state); module.IsSome() {
+				return module
 			}
 		}
 	}
@@ -137,20 +130,64 @@ func moduleTokenReferenceAtPosition(searchParams search_params.SearchParams, pos
 		preferredDoc = docId.Get()
 	}
 	currentModule := currentModuleForSearchParams(searchParams, state)
-	for _, moduleName := range moduleTokenReferenceCandidates(searchParams.Symbol(), currentModule) {
-		for _, module := range state.GetCanonicalModules(preferredDoc) {
-			if module.GetName() != moduleName {
-				continue
-			}
-			if !moduleVisibleFromCompletionScope(module, currentModule) {
-				continue
-			}
-
-			return option.Some[symbols.Indexable](module)
+	candidateNames := []string{}
+	if prefix := modulePrefixEndingAtToken(searchParams, sourceText); prefix != "" && prefix != searchParams.Symbol() {
+		prefixParts := strings.Split(prefix, "::")
+		candidateNames = append(candidateNames, modulePathReferenceCandidates(prefixParts, nil, len(prefixParts)-1, currentModule)...)
+	}
+	candidateNames = append(candidateNames, moduleTokenReferenceCandidates(searchParams.Symbol(), currentModule)...)
+	for _, moduleName := range candidateNames {
+		if module := visibleModuleOrNamespace(moduleName, preferredDoc, currentModule, state); module.IsSome() {
+			return module
 		}
 	}
 
 	return option.None[symbols.Indexable]()
+}
+
+// visibleModuleOrNamespace resolves moduleName to either an exact canonical
+// module or a synthetic namespace backed by the nearest visible child module.
+//
+// C3 stdlib files commonly declare leaf modules such as
+// `std::collections::list` without separate `std` or `std::collections`
+// declarations. Source still treats those prefixes as meaningful module
+// namespaces in import and qualified paths. Returning a namespace Module with
+// the requested name keeps hover text precise while borrowing the child module's
+// source range so definition requests have a stable location.
+func visibleModuleOrNamespace(moduleName string, preferredDoc string, currentModule *symbols.Module, state *project_state.ProjectState) option.Option[symbols.Indexable] {
+	var namespaceChild *symbols.Module
+	namespaceScore := 0
+	namespacePath := symbols.NewModulePathFromString(moduleName)
+
+	for _, module := range state.GetCanonicalModules(preferredDoc) {
+		if !moduleVisibleFromCompletionScope(module, currentModule) {
+			continue
+		}
+		if module.GetName() == moduleName {
+			return option.Some[symbols.Indexable](module)
+		}
+		if !module.GetModule().IsSubModuleOf(namespacePath) {
+			continue
+		}
+
+		score := strings.Count(module.GetName(), "::")
+		if namespaceChild == nil || score < namespaceScore || (score == namespaceScore && module.GetName() < namespaceChild.GetName()) {
+			namespaceChild = module
+			namespaceScore = score
+		}
+	}
+
+	if namespaceChild == nil {
+		return option.None[symbols.Indexable]()
+	}
+
+	namespace := symbols.NewModule(
+		moduleName,
+		namespaceChild.GetDocumentURI(),
+		namespaceChild.GetIdRange(),
+		namespaceChild.GetDocumentRange(),
+	)
+	return option.Some[symbols.Indexable](namespace)
 }
 
 // wordIsFollowedByModuleSeparator reports whether the word under the cursor is
@@ -162,6 +199,38 @@ func wordIsFollowedByModuleSeparator(searchParams search_params.SearchParams, so
 	}
 
 	return strings.HasPrefix(sourceText[endIndex:], "::")
+}
+
+// modulePrefixEndingAtToken returns the full module prefix that ends at the
+// token under the cursor.
+//
+// SourceCode.SymbolInPosition reports the token itself when the cursor is on an
+// intermediate qualifier, such as `collections` in
+// `std::collections::list`. The token is still followed by `::`, so the module
+// token path is responsible for recovering the already-written left prefix
+// before resolving the namespace.
+func modulePrefixEndingAtToken(searchParams search_params.SearchParams, sourceText string) string {
+	wordRange := searchParams.SymbolW().TextRange()
+	startIndex := wordRange.Start.IndexIn(sourceText)
+	endIndex := wordRange.End.IndexIn(sourceText)
+	if startIndex < 0 || endIndex > len(sourceText) || startIndex > endIndex {
+		return ""
+	}
+
+	prefixStart := startIndex
+	for prefixStart >= 2 && sourceText[prefixStart-2:prefixStart] == "::" {
+		identifierEnd := prefixStart - 2
+		identifierStart := identifierEnd
+		for identifierStart > 0 && isIdentifierByte(sourceText[identifierStart-1]) {
+			identifierStart--
+		}
+		if identifierStart == identifierEnd {
+			break
+		}
+		prefixStart = identifierStart
+	}
+
+	return sourceText[prefixStart:endIndex]
 }
 
 // moduleTokenReferenceCandidates builds module names for the token before a
@@ -179,6 +248,9 @@ func moduleTokenReferenceCandidates(moduleToken string, currentModule *symbols.M
 	}
 
 	appendCandidate(moduleToken)
+	for _, candidate := range stdCoreAliasModuleNames(moduleToken) {
+		appendCandidate(candidate)
+	}
 	if currentModule == nil {
 		return candidates
 	}
@@ -212,6 +284,11 @@ func modulePathReferenceCandidates(literalParts []string, resolvedModulePath []s
 
 	literalPath := strings.Join(literalParts, "::")
 	appendCandidate(literalPath)
+	if !strings.Contains(literalPath, "::") {
+		for _, candidate := range stdCoreAliasModuleNames(literalPath) {
+			appendCandidate(candidate)
+		}
+	}
 	if currentModule != nil {
 		currentModuleName := currentModule.GetName()
 		if currentModuleName != "" {

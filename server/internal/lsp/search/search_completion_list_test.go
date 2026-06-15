@@ -207,7 +207,7 @@ fn void? render()
 	)
 	search := NewSearchWithoutLog()
 
-	result := search.lexicalReceiverIndexableForBareAccess(&doc, position, &state.state, symbolInPosition)
+	result := search.lexicalReceiverIndexableForAccess(&doc, position, &state.state, symbolInPosition)
 	methods := state.state.SearchReceiverMethods("Renderer", "")
 
 	require.True(t, result.IsSome())
@@ -452,6 +452,53 @@ fn void Logger.warn(&self, String message, args...) => self.|||
 	))
 
 	assertCompletionLabels(t, completionList, "allocator", "messages", "Logger.log", "Logger.log_internal", "Logger.warn")
+}
+
+func TestBuildCompletionList_method_self_member_prefix_uses_lexical_receiver(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("interfacelist.c3", `module std::collections::interfacelist <Type>;
+
+struct InterfaceList
+{
+	Type* entries;
+}
+
+fn void InterfaceList.clear(&self) {}
+fn sz InterfaceList.len(&self) {}`)
+
+	source, position := parseBodyWithCursor(`module ge2d::ecs;
+
+import std::collections::interfacelist;
+
+interface Component {}
+
+alias ComponentList = interfacelist::InterfaceList{Component};
+
+struct Entity
+{
+	ComponentList components;
+}
+
+macro void Entity.add_component(&self, Component component)
+{
+	self.c|||
+}`)
+	state.registerDoc("entity.c3", source)
+
+	completionList := search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "entity.c3",
+		},
+		&state.state,
+	)
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "components")
+	assert.NotContains(t, labels, "case")
+	assert.NotContains(t, labels, "catch")
+	assert.NotContains(t, labels, "continue")
 }
 
 func TestContainingFunctionRange_falls_back_to_text_for_bare_dot_after_control_flow_parse_collapse(t *testing.T) {
@@ -727,6 +774,552 @@ func TestBuildCompletionList_should_return_nil_when_cursor_is_in_literal(t *test
 		&state.state)
 
 	assert.Equal(t, 0, len(completionList))
+}
+
+func TestBuildCompletionList_suppressesCommentsStringsAndNonTriggerPunctuation(t *testing.T) {
+	cases := []struct {
+		name   string
+		source string
+	}{
+		{
+			name: "raw string",
+			source: `module app;
+fn void main()
+{
+	String text = ` + "`" + `module hello;|||
+	` + "`" + `;
+}`,
+		},
+		{
+			name: "line comment",
+			source: `module app;
+fn void main()
+{
+	int value = 1; // contract[2:^4]|||
+}`,
+		},
+		{
+			name: "line comment first delimiter",
+			source: `module app;
+fn void main()
+{
+	int value = 1; |||// contract[2:^4]
+}`,
+		},
+		{
+			name: "line comment second delimiter",
+			source: `module app;
+fn void main()
+{
+	int value = 1; /|||/ contract[2:^4]
+}`,
+		},
+		{
+			name: "block comment",
+			source: `module app;
+fn void main()
+{
+	/* parser::parse();||| */
+}`,
+		},
+		{
+			name: "c3 block comment",
+			source: `module app;
+<*
+ parser::parse();|||
+*>
+fn void main()
+{
+	int value = 1;
+}`,
+		},
+		{
+			name: "semicolon punctuation",
+			source: `module app;
+fn void main()
+{
+	int value = 1;|||
+}`,
+		},
+		{
+			name: "cursor on semicolon punctuation",
+			source: `module app;
+fn void main()
+{
+	int value = 1|||;
+}`,
+		},
+		{
+			name: "bang punctuation",
+			source: `module app;
+fn void main()
+{
+	maybe()!|||;
+}`,
+		},
+		{
+			name: "cursor on bang punctuation",
+			source: `module app;
+fn void main()
+{
+	maybe()|||!;
+}`,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			source, position := parseBodyWithCursor(tt.source)
+			state := NewTestState()
+			search := NewSearchWithoutLog()
+			state.registerDoc("app.c3", source)
+
+			completionList := search.BuildCompletionList(
+				context.BuildFromDocumentPosition(
+					position.ToLSPPosition(),
+					"app.c3",
+					&state.state,
+				),
+				&state.state)
+
+			assert.Empty(t, completionList)
+		})
+	}
+}
+
+func TestBuildCompletionList_preservesSemanticTriggerContexts(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct Token
+{
+	int pos;
+	int len;
+}
+
+fn void parse()
+{
+	Token token;
+	token.|||
+}`))
+
+	assertCompletionLabels(t, completionList, "pos", "len")
+}
+
+func TestBuildCompletionList_existingDotTriggerCompletesReceiverChains(t *testing.T) {
+	sourceWithCursors := `module app;
+
+struct Buffer
+{
+	int len;
+}
+
+struct Lexer
+{
+	Buffer buffer;
+}
+
+struct ContractLexer
+{
+	Lexer lexer;
+	String description;
+}
+
+struct Token
+{
+	TokenKind kind;
+}
+
+fn void ContractLexer.init(&self, String contract) {}
+
+fn void parse()
+{
+	ContractLexer cl;
+	cl|||.init("value");
+	cl.lexer@@@.buffer;
+	cl.lexer.buffer###.len;
+	Token next;
+	next%%%.kind;
+}`
+	source, initPosition := parseBodyWithCursor(sourceWithCursors)
+	lexerSource, lexerPosition := parseBodyWithCursor(strings.Replace(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", "|||", 1))
+	bufferSource, bufferPosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", ""), "###", "|||", 1))
+	nextSource, nextPosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", ""), "###", ""), "%%%", "|||", 1))
+	source = strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(source, "@@@", ""), "###", ""), "%%%", "")
+	require.Equal(t, source, strings.ReplaceAll(strings.ReplaceAll(lexerSource, "###", ""), "%%%", ""))
+	require.Equal(t, source, strings.ReplaceAll(bufferSource, "%%%", ""))
+	require.Equal(t, source, nextSource)
+
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("app.c3", source)
+
+	completeAtDot := func(position symbols.Position) []protocol.CompletionItem {
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "app.c3",
+				CompletionTrigger: ".",
+			},
+			&state.state,
+		))
+	}
+
+	assertCompletionLabels(t, completeAtDot(initPosition), "ContractLexer.init", "lexer", "description")
+	assertCompletionLabels(t, completeAtDot(lexerPosition), "buffer")
+	assertCompletionLabels(t, completeAtDot(bufferPosition), "len")
+	assertCompletionLabels(t, completeAtDot(nextPosition), "kind")
+}
+
+func TestBuildCompletionList_builtinStringLenMember(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	source, position := parseBodyWithCursor(`module app;
+
+struct Lexer
+{
+	String buffer;
+}
+
+fn void parse()
+{
+	Lexer lexer;
+	lexer.buffer.|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "len")
+}
+
+func TestBuildCompletionList_builtinStringLenWithIndexedStringType(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("string.c3", `module std::core;
+
+struct String
+{
+	char* ptr;
+}
+
+fn bool String.contains(String self, char c) {}`)
+	source, position := parseBodyWithCursor(`module app;
+
+struct Lexer
+{
+	String buffer;
+}
+
+fn void parse()
+{
+	Lexer lexer;
+	lexer.buffer.|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "len")
+	assert.Contains(t, labels, "String.contains")
+}
+
+func TestBuildCompletionList_existingDotTriggerCompletesImportedReceiverChains(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("lexer.c3", `module lexer;
+
+enum TokenKind : ushort
+{
+	IDENT,
+	RETURN,
+}
+
+struct Token
+{
+	TokenKind kind;
+	int pos;
+	int len;
+}
+
+struct Lexer
+{
+	String buffer;
+}
+
+struct ContractLexer
+{
+	Lexer lexer;
+	String description;
+}
+
+fn void ContractLexer.init(&self, String contract) {}
+fn Token? ContractLexer.next(&self) {}
+`)
+
+	sourceWithCursors := `module parser::decl;
+import lexer;
+
+fn void parse_contract_decl()
+{
+	ContractLexer cl;
+	cl|||.init("value");
+	int total_inner_len = cl.lexer@@@.buffer.len;
+	Token next;
+	next%%%.kind;
+}`
+	source, initPosition := parseBodyWithCursor(sourceWithCursors)
+	lexerSource, lexerPosition := parseBodyWithCursor(strings.Replace(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", "|||", 1))
+	nextSource, nextPosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", ""), "%%%", "|||", 1))
+	source = strings.ReplaceAll(strings.ReplaceAll(source, "@@@", ""), "%%%", "")
+	require.Equal(t, source, strings.ReplaceAll(lexerSource, "%%%", ""))
+	require.Equal(t, source, nextSource)
+	state.registerDoc("decl.c3", source)
+
+	completeAtDot := func(position symbols.Position) []protocol.CompletionItem {
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "decl.c3",
+				CompletionTrigger: ".",
+			},
+			&state.state,
+		))
+	}
+
+	assertCompletionLabels(t, completeAtDot(initPosition), "ContractLexer.init", "lexer", "description")
+	assertCompletionLabels(t, completeAtDot(lexerPosition), "buffer")
+	assertCompletionLabels(t, completeAtDot(nextPosition), "kind")
+}
+
+func TestBuildCompletionList_importedImplicitEnumMembers(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("lexer.c3", `module lexer;
+
+enum TokenKind : ushort
+{
+	IDENT,
+	RETURN,
+}
+
+struct Token
+{
+	TokenKind kind;
+}`)
+	source, position := parseBodyWithCursor(`module parser::decl;
+import lexer;
+
+fn void parse(Token next)
+{
+	if (next.kind == RE|||) {}
+}`)
+	state.registerDoc("decl.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "decl.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "RETURN")
+}
+
+func TestBuildCompletionList_existingDotTriggerCompletesRealParserContractLexerShape(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("ast.c3", `module parser::ast;`)
+	state.registerDoc("plog.c3", `module parser::plog; fn void debug(String message, ...) {}`)
+	state.registerDoc("constants.c3", `module parser::constants;`)
+	state.registerDoc("workspace.c3", `module parser::workspace;`)
+	state.registerDoc("list.c3", `module std::collections::list;
+
+def List{Type} = Type[];
+fn void List.tinit(&self) {}
+`)
+	state.registerDoc("string.c3", `module std::core;
+
+typedef String = inline char[];
+fn bool String.contains(String self, String substr) {}
+`)
+	state.registerDoc("lexer.c3", `module lexer;
+import parser::plog;
+
+enum TokenKind : ushort
+{
+	IDENT,
+	RETURN,
+	EOF,
+}
+
+struct Token
+{
+	TokenKind kind;
+	int pos;
+	int len;
+}
+
+struct Lexer
+{
+	String buffer;
+}
+
+fn Token? Lexer.next(&self) {}
+
+struct ContractLexer
+{
+	Lexer lexer;
+	String description;
+}
+
+<*
+ @require contract.len >= 4 : "Contract must contain at least 4 chars"
+*>
+fn void ContractLexer.init(&self, String contract)
+{
+	String inner = contract[2:^4];
+	plog::debug("ContractLexer - string = %s", inner);
+	self.description = inner;
+}
+
+fn Token? ContractLexer.next(&self) => self.lexer.next();
+`)
+
+	sourceWithCursors := `module parser::parser;
+import parser::ast;
+import lexer;
+import parser::plog;
+import parser::constants;
+import std::collections::list;
+import parser::workspace @norecurse;
+import std::io;
+
+fn void parse_contract_decl()
+{
+	Token contract_token;
+	List{Token} contract_tokens;
+	contract_tokens.tinit();
+	ContractLexer cl;
+	cl|||.init(slice);
+	int first_at_index = total_inner_len - cl.lexer@@@.buffer###.len;
+	while (try next = cl.next())
+	{
+		if (next%%%.kind == RETURN) {}
+	}
+}`
+	source, initPosition := parseBodyWithCursor(sourceWithCursors)
+	lexerSource, lexerPosition := parseBodyWithCursor(strings.Replace(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", "|||", 1))
+	bufferSource, bufferPosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", ""), "###", "|||", 1))
+	nextSource, nextPosition := parseBodyWithCursor(strings.Replace(strings.ReplaceAll(strings.ReplaceAll(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", ""), "###", ""), "%%%", "|||", 1))
+	source = strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(source, "@@@", ""), "###", ""), "%%%", "")
+	require.Equal(t, source, strings.ReplaceAll(strings.ReplaceAll(lexerSource, "###", ""), "%%%", ""))
+	require.Equal(t, source, strings.ReplaceAll(bufferSource, "%%%", ""))
+	require.Equal(t, source, nextSource)
+	state.registerDoc("decl.c3", source)
+
+	completeAtDot := func(position symbols.Position) []protocol.CompletionItem {
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "decl.c3",
+				CompletionTrigger: ".",
+			},
+			&state.state,
+		))
+	}
+
+	assertCompletionLabels(t, completeAtDot(initPosition), "ContractLexer.init", "lexer", "description")
+	assertCompletionLabels(t, completeAtDot(lexerPosition), "buffer")
+	bufferCompletions := completeAtDot(bufferPosition)
+	assertCompletionLabels(t, bufferCompletions, "len", "String.contains")
+	assert.Len(t, completionLabelsByKind(bufferCompletions)["String.contains"], 1)
+	assertCompletionLabels(t, completeAtDot(nextPosition), "kind")
+}
+
+func TestBuildCompletionList_existingModuleSeparatorTriggerCompletesModuleMembers(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("parser_tests.c3", `module parser_tests;
+
+fn int count_kind(ModuleSection* section, NodeKind kind) {}
+macro Attribute* @attr(AliasDecl* decl, int index) {}
+`)
+
+	sourceWithCursors := `module decl_tests @test;
+import parser_tests;
+
+fn void parse()
+{
+	parser_tests|||::count_kind(null, 0);
+	parser_tests:@@@:count_kind(null, 0);
+}`
+	source, firstColonPosition := parseBodyWithCursor(sourceWithCursors)
+	secondColonSource, secondColonPosition := parseBodyWithCursor(strings.Replace(strings.Replace(sourceWithCursors, "|||", "", 1), "@@@", "|||", 1))
+	source = strings.ReplaceAll(source, "@@@", "")
+	require.Equal(t, source, secondColonSource)
+	state.registerDoc("app.c3", source)
+
+	completeAtColon := func(position symbols.Position) []protocol.CompletionItem {
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "app.c3",
+				CompletionTrigger: ":",
+			},
+			&state.state,
+		))
+	}
+
+	assertCompletionLabels(t, completeAtColon(firstColonPosition), "count_kind", "@attr")
+	assertCompletionLabels(t, completeAtColon(secondColonPosition), "count_kind", "@attr")
+}
+
+func TestBuildCompletionList_stdCoreTestModuleAliasMembers(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("test.c3", `module std::core::test;
+
+macro void eq(left, right) {}
+macro void ne(left, right) {}
+macro void gt(left, right) {}
+`)
+	source, position := parseBodyWithCursor(`module decl_tests @test;
+
+fn void parse()
+{
+	test::|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "eq", "ne", "gt")
 }
 
 func TestBuildCompletionList_suggests_C3_keywords(t *testing.T) {
@@ -1558,8 +2151,9 @@ func TestBuildCompletionList_struct_suggest_all_its_members(t *testing.T) {
 		{Label: "color", Kind: &expectedKind, Detail: cast.ToPtr("Color")},
 		{Label: "height", Kind: &expectedKind, Detail: cast.ToPtr("int")},
 		{
-			Label: "Square.toCircle",
-			Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
+			Label:      "Square.toCircle",
+			Kind:       cast.ToPtr(protocol.CompletionItemKindMethod),
+			FilterText: cast.ToPtr("toCircle"),
 			TextEdit: protocol.TextEdit{
 				NewText: "toCircle",
 				Range:   protocol_utils.NewLSPRange(6, 7, 6, 8),
@@ -1635,8 +2229,9 @@ func TestBuildCompletionList_struct_suggest_members_of_substruct(t *testing.T) {
 	assert.Equal(t, []protocol.CompletionItem{
 		{Label: "blue", Kind: &expectedKind, Detail: cast.ToPtr("int")},
 		{
-			Label: "Color.toHex",
-			Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
+			Label:      "Color.toHex",
+			Kind:       cast.ToPtr(protocol.CompletionItemKindMethod),
+			FilterText: cast.ToPtr("toHex"),
 			TextEdit: protocol.TextEdit{
 				NewText: "toHex",
 				Range:   protocol_utils.NewLSPRange(6, 13, 6, 14),
@@ -1712,8 +2307,9 @@ func TestBuildCompletionList_struct_suggest_method_with_prefix_of_substruct(t *t
 	assert.Equal(t, 1, len(filteredCompletionList))
 	assert.Equal(t, []protocol.CompletionItem{
 		{
-			Label: "Color.toHex",
-			Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
+			Label:      "Color.toHex",
+			Kind:       cast.ToPtr(protocol.CompletionItemKindMethod),
+			FilterText: cast.ToPtr("toHex"),
 			TextEdit: protocol.TextEdit{
 				NewText: "toHex",
 				Range:   protocol_utils.NewLSPRange(6, 13, 6, 14),
@@ -1930,8 +2526,9 @@ clr.asso`,
 				"Color.GREEN.",
 				[]protocol.CompletionItem{
 					{
-						Label: "Color.transparentize",
-						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
+						Label:      "Color.transparentize",
+						Kind:       cast.ToPtr(protocol.CompletionItemKindMethod),
+						FilterText: cast.ToPtr("transparentize"),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
 							Range:   protocol_utils.NewLSPRange(4, 12, 4, 13),
@@ -1945,8 +2542,9 @@ clr.asso`,
 				"Color.GREEN.transp",
 				[]protocol.CompletionItem{
 					{
-						Label: "Color.transparentize",
-						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
+						Label:      "Color.transparentize",
+						Kind:       cast.ToPtr(protocol.CompletionItemKindMethod),
+						FilterText: cast.ToPtr("transparentize"),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
 							Range:   protocol_utils.NewLSPRange(4, 12, 4, 18),
@@ -1961,8 +2559,9 @@ clr.asso`,
 green.`,
 				[]protocol.CompletionItem{
 					{
-						Label: "Color.transparentize",
-						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
+						Label:      "Color.transparentize",
+						Kind:       cast.ToPtr(protocol.CompletionItemKindMethod),
+						FilterText: cast.ToPtr("transparentize"),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
 							Range:   protocol_utils.NewLSPRange(5, 6, 5, 7),
@@ -1977,8 +2576,9 @@ green.`,
 green.transp`,
 				[]protocol.CompletionItem{
 					{
-						Label: "Color.transparentize",
-						Kind:  cast.ToPtr(protocol.CompletionItemKindMethod),
+						Label:      "Color.transparentize",
+						Kind:       cast.ToPtr(protocol.CompletionItemKindMethod),
+						FilterText: cast.ToPtr("transparentize"),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
 							Range:   protocol_utils.NewLSPRange(5, 6, 5, 12),
@@ -2612,9 +3212,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expected: []protocol.CompletionItem{
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Struct.fight",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Struct self)"),
+					Label:      "Struct.fight",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Struct self)"),
+					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
 						Range:   protocol_utils.NewLSPRange(19, 2, 19, 3),
@@ -2640,9 +3241,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expression: "x.fig",
 			expected: []protocol.CompletionItem{
 				{
-					Label:  "Struct.fight",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Struct self)"),
+					Label:      "Struct.fight",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Struct self)"),
+					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
 						Range:   protocol_utils.NewLSPRange(19, 2, 19, 5),
@@ -2662,9 +3264,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expected: []protocol.CompletionItem{
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Struct.fight",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Struct self)"),
+					Label:      "Struct.fight",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Struct self)"),
+					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
 						Range:   protocol_utils.NewLSPRange(22, 2, 22, 3),
@@ -2694,9 +3297,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expected: []protocol.CompletionItem{
 				{Label: "data", Kind: &varKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Enum.doer",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Enum self)"),
+					Label:      "Enum.doer",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Enum self)"),
+					FilterText: cast.ToPtr("doer"),
 					TextEdit: protocol.TextEdit{
 						NewText: "doer",
 						Range:   protocol_utils.NewLSPRange(19, 2, 19, 3),
@@ -2726,9 +3330,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expected: []protocol.CompletionItem{
 				{Label: "data", Kind: &varKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Enum.doer",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Enum self)"),
+					Label:      "Enum.doer",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Enum self)"),
+					FilterText: cast.ToPtr("doer"),
 					TextEdit: protocol.TextEdit{
 						NewText: "doer",
 						Range:   protocol_utils.NewLSPRange(22, 2, 22, 3),
@@ -2776,9 +3381,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expected: []protocol.CompletionItem{
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Struct.fight",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Struct self)"),
+					Label:      "Struct.fight",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Struct self)"),
+					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
 						Range:   protocol_utils.NewLSPRange(19, 2, 19, 3),
@@ -2795,9 +3401,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expression: "x.",
 			expected: []protocol.CompletionItem{
 				{
-					Label:  "Abc.distmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Abc self)"),
+					Label:      "Abc.distmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Abc self)"),
+					FilterText: cast.ToPtr("distmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "distmethod",
 						Range:   protocol_utils.NewLSPRange(20, 2, 20, 3),
@@ -2815,9 +3422,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expression: "x.",
 			expected: []protocol.CompletionItem{
 				{
-					Label:  "Abc.distmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Abc self)"),
+					Label:      "Abc.distmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Abc self)"),
+					FilterText: cast.ToPtr("distmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "distmethod",
 						Range:   protocol_utils.NewLSPRange(20, 2, 20, 3),
@@ -2825,9 +3433,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					Documentation: nil},
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Struct.fight",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Struct self)"),
+					Label:      "Struct.fight",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Struct self)"),
+					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
 						Range:   protocol_utils.NewLSPRange(20, 2, 20, 3),
@@ -2850,36 +3459,40 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expression: "x.",
 			expected: []protocol.CompletionItem{
 				{
-					Label:  "Aabc.abcmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Aabc self)"),
+					Label:      "Aabc.abcmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Aabc self)"),
+					FilterText: cast.ToPtr("abcmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "abcmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Adef.defmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Adef self)"),
+					Label:      "Adef.defmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Adef self)"),
+					FilterText: cast.ToPtr("defmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "defmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Aghi.ghimethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Aghi self)"),
+					Label:      "Aghi.ghimethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Aghi self)"),
+					FilterText: cast.ToPtr("ghimethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "ghimethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Ajkl.jklmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Ajkl self)"),
+					Label:      "Ajkl.jklmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Ajkl self)"),
+					FilterText: cast.ToPtr("jklmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "jklmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
@@ -2887,9 +3500,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					Documentation: nil},
 				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Struct.fight",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Struct self)"),
+					Label:      "Struct.fight",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Struct self)"),
+					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
@@ -2912,18 +3526,20 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expression: "x.",
 			expected: []protocol.CompletionItem{
 				{
-					Label:  "Aghi.ghimethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Aghi self)"),
+					Label:      "Aghi.ghimethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Aghi self)"),
+					FilterText: cast.ToPtr("ghimethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "ghimethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Ajkl.jklmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Ajkl self)"),
+					Label:      "Ajkl.jklmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Ajkl self)"),
+					FilterText: cast.ToPtr("jklmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "jklmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
@@ -2947,36 +3563,40 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expression: "x.",
 			expected: []protocol.CompletionItem{
 				{
-					Label:  "Aabc.abcmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Aabc self)"),
+					Label:      "Aabc.abcmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Aabc self)"),
+					FilterText: cast.ToPtr("abcmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "abcmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Adef.defmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Adef self)"),
+					Label:      "Adef.defmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Adef self)"),
+					FilterText: cast.ToPtr("defmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "defmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Aghi.ghimethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Aghi self)"),
+					Label:      "Aghi.ghimethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Aghi self)"),
+					FilterText: cast.ToPtr("ghimethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "ghimethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Ajkl.jklmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Ajkl self)"),
+					Label:      "Ajkl.jklmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Ajkl self)"),
+					FilterText: cast.ToPtr("jklmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "jklmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
@@ -2984,9 +3604,10 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					Documentation: nil},
 				{Label: "data", Kind: &varKind, Detail: cast.ToPtr("int"), Documentation: nil},
 				{
-					Label:  "Enum.doer",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Enum self)"),
+					Label:      "Enum.doer",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Enum self)"),
+					FilterText: cast.ToPtr("doer"),
 					TextEdit: protocol.TextEdit{
 						NewText: "doer",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
@@ -3009,18 +3630,20 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			expression: "x.",
 			expected: []protocol.CompletionItem{
 				{
-					Label:  "Aghi.ghimethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Aghi self)"),
+					Label:      "Aghi.ghimethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Aghi self)"),
+					FilterText: cast.ToPtr("ghimethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "ghimethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
 					},
 					Documentation: nil},
 				{
-					Label:  "Ajkl.jklmethod",
-					Kind:   &methodKind,
-					Detail: cast.ToPtr("fn void(Ajkl self)"),
+					Label:      "Ajkl.jklmethod",
+					Kind:       &methodKind,
+					Detail:     cast.ToPtr("fn void(Ajkl self)"),
+					FilterText: cast.ToPtr("jklmethod"),
 					TextEdit: protocol.TextEdit{
 						NewText: "jklmethod",
 						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
@@ -4058,6 +4681,53 @@ fn void? init()
 			assert.Contains(t, labels["window"], protocol.CompletionItemKindVariable, "expected local window variable in %s completion, got: %v", tt.name, completionList)
 		})
 	}
+}
+
+func TestBuildCompletionList_local_variable_prefix_inside_incomplete_statement(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	appSource, position := parseBodyWithCursor(`module parser;
+
+struct AliasDecl
+{
+	int name;
+}
+
+<*
+ alias_decl ::= 'alias' alias_name generic_decl? attributes? '=' alias_source ';'
+ Alias names are classified by lexer token kind and require the target path's
+ final token kind to match.
+*>
+fn void parse_alias_decl()
+{
+	AliasDecl* alias_decl;
+
+	do CHECK_NAME:
+	{
+		Token t = @expect_some_else(ctx, { TYPE_IDENT, IDENT, CONST_IDENT, AT_IDENT } ; err)
+		{
+			ctx.error("Expected alias name identifier");
+			alias_decl.name = 0;
+			break CHECK_NAME;
+		}!;
+
+		alias_|||
+		alias_decl.name = 1;
+	};
+}`)
+	state.registerDoc("decl.c3", appSource)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "decl.c3",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels["alias_decl"], protocol.CompletionItemKindVariable, "expected local alias_decl for incomplete bare prefix, got: %v", completionList)
 }
 
 func TestBuildCompletionList_stdlib_generic_struct_field_methods_from_cache(t *testing.T) {

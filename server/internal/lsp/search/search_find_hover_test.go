@@ -1,10 +1,12 @@
 package search
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
 
@@ -81,6 +83,137 @@ fn void ColorBuffer.clear_color(&self, uint color) {
 		},
 	})
 	assert.Equal(t, expectedHover, hover)
+}
+
+func TestProjectState_FindHoverInformation_includes_documentation_for_fields_and_globals(t *testing.T) {
+	state := NewTestState()
+	source, fieldPosition := parseBodyWithCursor(`module app;
+
+<*
+Tracks the registry shared by systems.
+*>
+int registry_count;
+
+struct Registry {
+	<*
+	List of component pools.
+	*>
+	InterfaceList{IPool} component_|||pools;
+}
+
+fn void inspect(Registry* registry)
+{
+	registry_count;
+	registry.component_pools;
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	fieldHover := search.FindHoverInformation("app.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "app.c3"},
+			Position:     fieldPosition.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, fieldHover.IsSome())
+	fieldContents, ok := fieldHover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Equal(t, "InterfaceList component_pools\n\n### Documentation\n\nList of component pools.", fieldContents.Value)
+
+	_, globalPosition := parseBodyWithCursor(strings.Replace(source, "registry_count;", "registry_|||count;", 1))
+	globalHover := search.FindHoverInformation("app.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "app.c3"},
+			Position:     globalPosition.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, globalHover.IsSome())
+	globalContents, ok := globalHover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Equal(t, "int registry_count\n\n### Documentation\n\nTracks the registry shared by systems.", globalContents.Value)
+}
+
+func TestProjectState_FindHoverInformation_module_references(t *testing.T) {
+	tests := []struct {
+		name         string
+		stdlibSource string
+		source       string
+		expected     string
+	}{
+		{
+			name: "std collections import root",
+			stdlibSource: `module std::collections::list <Type>;
+`,
+			source: `module app;
+
+import st|||d::collections::list;
+`,
+			expected: "std",
+		},
+		{
+			name: "std collections import child",
+			stdlibSource: `module std::collections::list <Type>;
+`,
+			source: `module app;
+
+import std::collect|||ions::list;
+`,
+			expected: "std::collections",
+		},
+		{
+			name: "std core test alias token",
+			stdlibSource: `module std::core::test;
+
+macro void eq(left, right) {}
+macro void ne(left, right) {}
+`,
+			source: `module app @test;
+
+fn void parse()
+{
+	te|||st::eq(1, 1);
+}`,
+			expected: "std::core::test",
+		},
+		{
+			name: "std core mem alloc alias token",
+			stdlibSource: `module std::core::mem::alloc;
+
+macro clone_slice(Allocator allocator, slice) {}
+`,
+			source: `module app;
+
+fn void parse()
+{
+	all|||oc::clone_slice(mem, data);
+}`,
+			expected: "std::core::mem::alloc",
+		},
+	}
+
+	search := NewSearchWithoutLog()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := NewTestState()
+			state.registerDoc("stdlib.c3", tt.stdlibSource)
+			source, position := parseBodyWithCursor(tt.source)
+			state.registerDoc("app.c3", source)
+
+			hover := search.FindHoverInformation("app.c3", &protocol.HoverParams{
+				TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: "app.c3"},
+					Position:     position.ToLSPPosition(),
+				},
+			}, &state.state)
+
+			require.True(t, hover.IsSome(), "expected hover for %s", tt.expected)
+			contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+			require.True(t, ok)
+			assert.Equal(t, tt.expected, contents.Value)
+		})
+	}
 }
 
 func TestProjectState_FindHoverInformationFromDifferentFile(t *testing.T) {

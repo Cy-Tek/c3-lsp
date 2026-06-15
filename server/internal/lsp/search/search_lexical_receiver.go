@@ -166,23 +166,25 @@ func lexicalSelfReceiverTypeForBareAccess(beforeCursor string) option.Option[str
 	return option.Some(typeName)
 }
 
-// lexicalReceiverIndexableForBareAccess resolves a simple textual receiver type
-// into the indexed type declaration used by member/method completion.
+// lexicalReceiverIndexableForAccess resolves a simple textual receiver type into
+// the indexed type declaration used by member/method completion.
 //
-// It is intentionally used only after parser-backed lookup failed for a bare dot.
-// That keeps normal completion behavior parser-driven while giving incomplete
-// control-flow bodies a cheap rescue path before speculative parsing.
-func (s *Search) lexicalReceiverIndexableForBareAccess(
+// It is intentionally used only when parser-backed lookup is fragile or has
+// failed for an incomplete access expression. That keeps normal completion
+// behavior parser-driven while giving `receiver.` and `receiver.prefix`
+// completion states a cheap rescue path before returning fallback suggestions.
+func (s *Search) lexicalReceiverIndexableForAccess(
 	doc *document.Document,
 	cursorPos symbols.Position,
 	state *l.ProjectState,
 	symbolInPosition sourcecode.Word,
 ) option.Option[symbols.Indexable] {
-	if !symbolInPosition.IsSeparator() || !symbolInPosition.HasAccessPath() {
+	receiverBeforeSymbol := previousAccessPath(symbolInPosition)
+	if receiverBeforeSymbol.IsNone() {
 		return option.None[symbols.Indexable]()
 	}
 
-	receiver := symbolInPosition.PrevAccessPath().Text()
+	receiver := receiverBeforeSymbol.Get().Text()
 	receiverType := lexicalReceiverTypeForBareAccess(doc, cursorPos, receiver)
 	if receiverType.IsNone() {
 		return option.None[symbols.Indexable]()

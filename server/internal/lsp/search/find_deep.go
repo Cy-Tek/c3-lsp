@@ -44,6 +44,13 @@ func findDeepFirst(identifier string, position symbols.Position, node symbols.In
 			if child.GetName() == identifier {
 				return child, depth
 			}
+			if enum, ok := child.(*symbols.Enum); ok {
+				for _, enumerator := range enum.GetEnumerators() {
+					if enumerator.GetName() == identifier {
+						return enumerator, depth + 1
+					}
+				}
+			}
 		}
 		for _, child := range node.NestedScopes() {
 			if child.GetName() == identifier {

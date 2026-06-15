@@ -69,6 +69,43 @@ func appendModuleCandidate(candidates []symbols.ModulePath, seen map[string]bool
 	return append(candidates, modulePath)
 }
 
+// modulePathLookupCandidates returns the concrete module paths that can satisfy
+// an explicit module reference.
+//
+// C3 exposes std::core modules through their leaf name in ordinary source, so
+// code may write `test::eq`, `string::from_struct`, or `alloc::clone_slice`
+// without importing `std::core::test`, `std::core::string`, or
+// `std::core::mem::alloc`. The literal path remains the first candidate to
+// preserve normal project-module behavior, and language-supplied std aliases are
+// considered only for single-segment paths.
+func modulePathLookupCandidates(modulePath symbols.ModulePath) []symbols.ModulePath {
+	candidates := []symbols.ModulePath{modulePath}
+	moduleName := modulePath.GetName()
+	if moduleName != "" && !strings.Contains(moduleName, "::") {
+		for _, candidate := range stdCoreAliasModuleNames(moduleName) {
+			candidates = append(candidates, symbols.NewModulePathFromString(candidate))
+		}
+	}
+
+	return candidates
+}
+
+// stdCoreAliasModuleNames returns canonical stdlib modules that C3 lets source
+// address through a single leaf segment.
+//
+// Most core modules live directly under `std::core`, but memory allocation is a
+// nested submodule exposed as `alloc::...` in ordinary code. Keeping that alias
+// expansion in one helper lets definition, hover, and completion share the same
+// language-level module surface.
+func stdCoreAliasModuleNames(moduleName string) []string {
+	switch moduleName {
+	case "alloc":
+		return []string{"std::core::alloc", "std::core::mem::alloc"}
+	default:
+		return []string{"std::core::" + moduleName}
+	}
+}
+
 // moduleVisibleFromCompletionScope reports whether module itself may be offered
 // or searched from currentModule.
 //
@@ -135,7 +172,9 @@ func (s *Search) findModulesInCompletionScope(params FindSymbolsParams, state *p
 			}
 		}
 
-		currentContextModules = appendModuleCandidate(currentContextModules, currentContextModuleSeen, scopedModulePath)
+		for _, candidate := range modulePathLookupCandidates(scopedModulePath) {
+			currentContextModules = appendModuleCandidate(currentContextModules, currentContextModuleSeen, candidate)
+		}
 	}
 
 	// -------------------------------------
@@ -200,6 +239,27 @@ func declarationVisibleFromCompletionScope(symbol symbols.Indexable, scopedModul
 	return visibleDeclaration(symbol, scopedModule.currentModule)
 }
 
+// moduleExplicitlyImportedBy reports whether importedModule is one of the
+// module paths written in currentModule's import declarations.
+//
+// Imported enum members are legal bare values in C3 source, but implicitly
+// reachable modules should not dump their enum values into every completion
+// list. This helper keeps that distinction local to completion scope assembly.
+func moduleExplicitlyImportedBy(currentModule *symbols.Module, importedModule *symbols.Module) bool {
+	if currentModule == nil || importedModule == nil {
+		return false
+	}
+
+	importedModuleName := importedModule.GetModuleString()
+	for _, importPath := range currentModule.Imports {
+		if modulePathMatchesSuffix(importPath, importedModuleName) || modulePathMatchesSuffix(importedModuleName, importPath) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Returns all symbols in scope.
 // Detail: StructMembers and Enumerables are inlined
 func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectState) []symbols.Indexable {
@@ -241,7 +301,7 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 			// When the user writes "some_module::", they want top-level enum type (eg. Foo),
 			// not individual enum values (ONE, TWO). Enum values are accessed
 			// via the enum type (e.g. Foo.ONE).
-			if params.scopedToModulePath.IsNone() && !isForeignModule {
+			if params.scopedToModulePath.IsNone() && (!isForeignModule || moduleExplicitlyImportedBy(scopedModule.currentModule, module)) {
 				for _, enumerable := range enum.GetEnumerators() {
 					symbolsCollection = append(symbolsCollection, enumerable)
 				}

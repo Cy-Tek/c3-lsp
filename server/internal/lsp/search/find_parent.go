@@ -1,6 +1,8 @@
 package search
 
 import (
+	"strings"
+
 	"github.com/pherrymason/c3-lsp/internal/lsp/project_state"
 	"github.com/pherrymason/c3-lsp/internal/lsp/search_params"
 	"github.com/pherrymason/c3-lsp/pkg/document/sourcecode"
@@ -185,11 +187,12 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 			}
 
 			if isDistinct || !isInspectable(elm) {
+				symbolsHierarchy = appendResolutionContext(symbolsHierarchy, elm)
 				elm = s.resolve(elm, docId.Get(), searchParams.ModuleInCursor(), projState, symbolsHierarchy, debugger)
 				if elm == nil {
 					return NewSearchResultEmptyWithTraversedModules(result.traversedModules)
 				}
-				symbolsHierarchy = append(symbolsHierarchy, elm)
+				symbolsHierarchy = appendResolutionContext(symbolsHierarchy, elm)
 			} else {
 				break
 			}
@@ -425,6 +428,14 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 				}
 			}
 
+			if !foundMember && searchingSymbol.Text() == "len" && indexableHasBuiltinLen(strukt) {
+				member := syntheticLenMember(strukt.GetModuleString(), docId.Get())
+				elm = &member
+				symbolsHierarchy = append(symbolsHierarchy, elm)
+				state.Advance()
+				foundMember = true
+			}
+
 			if !foundMember {
 				if !methodsReadable {
 					// Can't search further (methods inaccessible).
@@ -445,6 +456,9 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 				}
 				iterSearch = newIterSearch
 				elm = result.Get()
+				if narrowed := s.narrowNodeAsCallReturn(elm, searchingSymbol, docId.Get(), projState); narrowed.IsSome() {
+					elm = narrowed.Get()
+				}
 				symbolsHierarchy = append(symbolsHierarchy, elm)
 				state.Advance()
 			}
@@ -509,15 +523,38 @@ func isInspectable(elm symbols.Indexable) bool {
 	return isInspectable
 }
 
+// appendResolutionContext records the semantic chain that led to the current
+// symbol while avoiding adjacent duplicates.
+//
+// Generic substitution in resolveType needs both sides of a hop: the concrete
+// receiver, such as `List{Token} contract_tokens`, and the unresolved generic
+// declaration currently being resolved, such as `fn Type? List.last(&self)`.
+// Keeping that context in one ordered slice lets hover, definition, and
+// completion reuse the same resolver behavior while avoiding mutation of the
+// indexed project symbols.
+func appendResolutionContext(hierarchy []symbols.Indexable, elm symbols.Indexable) []symbols.Indexable {
+	if elm == nil {
+		return hierarchy
+	}
+	if len(hierarchy) > 0 && hierarchy[len(hierarchy)-1] == elm {
+		return hierarchy
+	}
+
+	return append(hierarchy, elm)
+}
+
 func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string, projState *project_state.ProjectState, symbolsHierarchy []symbols.Indexable, debugger FindDebugger) symbols.Indexable {
 	var symbol sourcecode.Word
+	var unresolvedType option.Option[symbols.Type]
 	switch elm.(type) {
 	case *symbols.Variable:
 		variable, _ := elm.(*symbols.Variable)
 		variable = l.resolveForeachVariableType(variable, projState.GetDocument(docId), projState, debugger)
+		variable = l.resolveOptionalFlowVariableType(variable, projState.GetDocument(docId), projState, debugger)
 		if variable.GetType().GetName() == "" {
 			return nil
 		}
+		unresolvedType = option.Some(*variable.GetType())
 		symbol = sourcecode.NewWord(variable.GetType().GetName(), variable.GetIdRange())
 	case *symbols.StructMember:
 		sm, _ := elm.(*symbols.StructMember)
@@ -525,10 +562,19 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 			// This is an inline struct definition, just return it
 			return sm.Substruct().Get()
 		} else {
+			unresolvedType = option.Some(*sm.GetType())
+			if sm.GetType().IsCollection() && sm.GetType().GetName() != "String" {
+				if synthetic := syntheticInspectableTypeFor(*sm.GetType(), docId); synthetic.IsSome() {
+					return synthetic.Get()
+				}
+			}
 			symbol := projState.SearchByFQN(sm.GetType().GetFullQualifiedName())
 			if len(symbol) > 0 {
 				return symbol[0]
 			} else {
+				if synthetic := syntheticInspectableTypeFor(*sm.GetType(), docId); synthetic.IsSome() {
+					return synthetic.Get()
+				}
 				return nil
 				//panic(fmt.Sprintf("Could not resolve structmember symbol: %s, with query: %s", elm.GetName(), sm.GetType().GetFullQualifiedName()))
 			}
@@ -540,6 +586,7 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 		returnType := fun.GetReturnType()
 		_type := l.resolveType(*returnType, symbolsHierarchy, projState)
 
+		unresolvedType = option.Some(_type)
 		symbol = sourcecode.NewWord(_type.GetName(), fun.GetIdRange())
 
 	case *symbols.Def:
@@ -547,7 +594,12 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 		def := elm.(*symbols.Def)
 		var query string
 		if def.ResolvesToType() {
-			query = def.ResolvedType().GetFullQualifiedName()
+			resolvedType := *def.ResolvedType()
+			unresolvedType = option.Some(resolvedType)
+			query = resolvedType.GetFullQualifiedName()
+			if synthetic := syntheticInspectableTypeForIndexable(def, docId); synthetic.IsSome() {
+				return synthetic.Get()
+			}
 		} else {
 			// ??? This was first version of this search
 			query = def.GetModuleString() + "::" + def.GetResolvesTo()
@@ -563,6 +615,12 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 		// Translate to the real symbol
 		distinct := elm.(*symbols.Distinct)
 		query := distinct.GetBaseType().GetFullQualifiedName()
+		if synthetic := syntheticInspectableTypeForIndexable(distinct, docId); synthetic.IsSome() {
+			return synthetic.Get()
+		}
+		if synthetic := syntheticInspectableTypeFor(*distinct.GetBaseType(), docId); synthetic.IsSome() {
+			return synthetic.Get()
+		}
 
 		symbols := projState.SearchByFQN(query)
 		if len(symbols) > 0 {
@@ -581,10 +639,175 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 	found := l.findClosestSymbolDeclaration(iterSearch, projState, debugger.goIn())
 
 	if found.IsNone() {
+		if unresolvedType.IsSome() {
+			if synthetic := syntheticInspectableTypeFor(unresolvedType.Get(), docId); synthetic.IsSome() {
+				return synthetic.Get()
+			}
+		}
 		return nil
 		//panic(fmt.Sprintf("Could not resolve symbol: %s", elm.GetName()))
 	}
 	return found.Get()
+}
+
+// narrowNodeAsCallReturn resolves the C3 parser AST helper `Node.as($kind)` to
+// the concrete node payload selected by the compile-time enum argument.
+//
+// The real stdlib/parser macro has no ordinary return type for the LSP to index:
+// it returns `&self.<lowercase kind>` via compile-time evaluation. Rather than
+// teaching every macro body to the resolver, this helper handles that documented
+// AST idiom at the method-call boundary. The caller supplies the source word for
+// the method token, so the helper can read the immediate call argument from the
+// active document and then continue through the normal struct member/type lookup
+// path.
+func (s *Search) narrowNodeAsCallReturn(method symbols.Indexable, callWord sourcecode.Word, docId string, projState *project_state.ProjectState) option.Option[symbols.Indexable] {
+	function, ok := method.(*symbols.Function)
+	if !ok {
+		return option.None[symbols.Indexable]()
+	}
+	if function.GetTypeIdentifier() != "Node" || function.GetMethodName() != "as" {
+		return option.None[symbols.Indexable]()
+	}
+
+	doc := projState.GetDocument(docId)
+	argument := firstCallArgumentAfterWord(doc.SourceCode.Text, callWord)
+	if argument.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+
+	memberName := nodeAsMemberName(argument.Get())
+	if memberName.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+
+	nodeSymbols := projState.SearchByFQN(function.GetModuleString() + "::" + function.GetTypeIdentifier())
+	for _, nodeSymbol := range nodeSymbols {
+		nodeStruct, ok := nodeSymbol.(*symbols.Struct)
+		if !ok {
+			continue
+		}
+
+		for _, member := range nodeStruct.GetMembers() {
+			if member.GetName() != memberName.Get() {
+				continue
+			}
+
+			if member.IsStruct() {
+				substruct := member.Substruct()
+				if substruct.IsSome() {
+					return option.Some[symbols.Indexable](substruct.Get())
+				}
+			}
+
+			memberType := member.GetType()
+			if memberType.GetName() == "" {
+				return option.None[symbols.Indexable]()
+			}
+
+			for _, typeSymbol := range projState.SearchByFQN(memberType.GetFullQualifiedName()) {
+				return option.Some(typeSymbol)
+			}
+
+			// Some parser fixtures omit the module on member types even though the
+			// member belongs to the same module as Node. Try that local module before
+			// giving up.
+			for _, typeSymbol := range projState.SearchByFQN(function.GetModuleString() + "::" + memberType.GetName()) {
+				return option.Some(typeSymbol)
+			}
+
+			return option.Some[symbols.Indexable](member)
+		}
+	}
+
+	return option.None[symbols.Indexable]()
+}
+
+// firstCallArgumentAfterWord returns the first top-level argument inside the
+// call expression immediately following word.
+//
+// SourceCode intentionally stores access-path words without method-call
+// argument text. This scanner recovers just enough call-site syntax for targeted
+// semantic refinements such as `Node.as(TYPE_EXPR)`, while ignoring nested
+// parentheses so expressions like `as(kind_for(TYPE_EXPR), other)` still return
+// the complete first argument.
+func firstCallArgumentAfterWord(sourceText string, word sourcecode.Word) option.Option[string] {
+	index := word.TextRange().End.IndexIn(sourceText)
+	if index > len(sourceText) {
+		return option.None[string]()
+	}
+
+	for index < len(sourceText) && (sourceText[index] == ' ' || sourceText[index] == '\t' || sourceText[index] == '\n' || sourceText[index] == '\r') {
+		index++
+	}
+	if index >= len(sourceText) || sourceText[index] != '(' {
+		return option.None[string]()
+	}
+
+	start := index + 1
+	depth := 0
+	for index = start; index < len(sourceText); index++ {
+		switch sourceText[index] {
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return option.Some(strings.TrimSpace(sourceText[start:index]))
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				return option.Some(strings.TrimSpace(sourceText[start:index]))
+			}
+		}
+	}
+
+	return option.None[string]()
+}
+
+// nodeAsMemberName converts the enum argument used by `Node.as` into the union
+// member that the macro returns.
+//
+// C3 parser AST kinds are named in enum style (`TYPE_EXPR`) while the `Node`
+// payload fields use lowercase snake case (`type_expr`). Qualified references
+// such as `NodeKind.TYPE_EXPR` and `parser::ast::TYPE_EXPR` are accepted by
+// looking at the final identifier segment only.
+func nodeAsMemberName(argument string) option.Option[string] {
+	argument = strings.TrimSpace(argument)
+	if argument == "" {
+		return option.None[string]()
+	}
+
+	end := len(argument)
+	for end > 0 {
+		ch := argument[end-1]
+		if isIdentifierByte(ch) {
+			break
+		}
+		end--
+	}
+	if end == 0 {
+		return option.None[string]()
+	}
+
+	start := end - 1
+	for start >= 0 && isIdentifierByte(argument[start]) {
+		start--
+	}
+	identifier := argument[start+1 : end]
+	if identifier == "" {
+		return option.None[string]()
+	}
+
+	return option.Some(strings.ToLower(identifier))
+}
+
+// isIdentifierByte reports whether b is part of the ASCII identifier surface
+// used by C3 enum constants and struct members.
+func isIdentifierByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_'
 }
 
 func (l *Search) resolveType(_type symbols.Type, hierarchySymbols []symbols.Indexable, projState *project_state.ProjectState) symbols.Type {
@@ -641,7 +864,7 @@ func (l *Search) resolveType(_type symbols.Type, hierarchySymbols []symbols.Inde
 		return _type
 	}
 
-	panic("Generic type not found")
+	return _type
 }
 
 type FindParentState struct {
