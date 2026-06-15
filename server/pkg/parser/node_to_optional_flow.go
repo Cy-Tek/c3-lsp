@@ -55,7 +55,7 @@ func (p *Parser) nodeToTryAliasVariable(tryNode *sitter.Node, currentModule *idx
 		return nil
 	}
 
-	bodyRange := optionalFlowIfBodyRange(tryNode)
+	bodyRange := optionalFlowBodyRange(tryNode)
 	if bodyRange == nil {
 		return nil
 	}
@@ -93,7 +93,7 @@ func (p *Parser) nodeToCatchAliasVariable(catchNode *sitter.Node, currentModule 
 		return nil
 	}
 
-	bodyRange := optionalFlowIfBodyRange(catchNode)
+	bodyRange := optionalFlowBodyRange(catchNode)
 	if bodyRange == nil {
 		return nil
 	}
@@ -136,11 +136,17 @@ func optionalFlowAliasAndSource(node *sitter.Node) (*sitter.Node, *sitter.Node) 
 	return aliasNode, sourceNode
 }
 
-// optionalFlowIfBodyRange finds the compound statement controlled by the
-// nearest `if_stmt` around an optional flow node.
-func optionalFlowIfBodyRange(node *sitter.Node) *idx.Range {
+// optionalFlowBodyRange finds the compound statement controlled by the nearest
+// optional-flow statement around an alias node.
+//
+// C3 allows assignment-form optional flow in both conditional branches and
+// loops, such as `if (try value = optional)` and
+// `while (try value = next())`. The alias is only valid inside the controlled
+// compound body, so parser extraction stores that body range as the local
+// variable's document range for later semantic resolution.
+func optionalFlowBodyRange(node *sitter.Node) *idx.Range {
 	for current := node.Parent(); current != nil; current = current.Parent() {
-		if current.Type() != "if_stmt" {
+		if current.Type() != "if_stmt" && current.Type() != "while_stmt" {
 			continue
 		}
 

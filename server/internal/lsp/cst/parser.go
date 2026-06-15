@@ -162,11 +162,14 @@ func normalizeExternVariableDeclarations(source string) string {
 	return string(normalized)
 }
 
-// normalizeNamedArrayTypeSizes rewrites array bounds like `[IDSIZE]` to empty
-// brackets before parsing. The embedded grammar accepts literal-sized and
-// unsized arrays, while generated bindings can use constants as bounds. Blanking
-// only the identifier keeps following declarations visible without shifting
-// source ranges.
+// normalizeNamedArrayTypeSizes rewrites type array bounds like `[IDSIZE]` to
+// empty brackets before parsing.
+//
+// The embedded grammar accepts literal-sized and unsized array types, while
+// generated bindings can use constants as type bounds. The rewrite is
+// deliberately limited to brackets that follow a token shaped like a type; doing
+// the same rewrite for every bracket pair corrupts ordinary subscript
+// expressions such as `text[i]` into invalid `text[ ]` syntax.
 func normalizeNamedArrayTypeSizes(source string) string {
 	normalized := []byte(source)
 	for i := 0; i < len(normalized); i++ {
@@ -200,6 +203,9 @@ func normalizeNamedArrayTypeSizes(source string) string {
 		if normalized[i] != '[' {
 			continue
 		}
+		if !isArrayTypeSuffixContext(normalized, i) {
+			continue
+		}
 		closeIndex := i + 1
 		for closeIndex < len(normalized) && normalized[closeIndex] != ']' && normalized[closeIndex] != '\n' && normalized[closeIndex] != '\r' {
 			closeIndex++
@@ -227,6 +233,64 @@ func normalizeNamedArrayTypeSizes(source string) string {
 	}
 
 	return string(normalized)
+}
+
+// isArrayTypeSuffixContext reports whether `[` appears immediately after a
+// token that can begin or extend a type. This keeps the named-array-size
+// normalizer focused on declarations such as `char[IDSIZE] name;` and
+// `SomeType[COUNT] value;`, while avoiding lowercase expression subscripts.
+func isArrayTypeSuffixContext(source []byte, openBracketIndex int) bool {
+	tokenStart, tokenEnd := previousToken(source, openBracketIndex)
+	if tokenStart == -1 {
+		return false
+	}
+
+	token := string(source[tokenStart:tokenEnd])
+	if isBuiltinTypeToken(token) {
+		return true
+	}
+	if len(token) > 0 && ((token[0] >= 'A' && token[0] <= 'Z') || token[0] == '$' || token[0] == '@') {
+		return true
+	}
+
+	return token == "]" || token == "*" || token == "?"
+}
+
+// previousToken returns the byte range of the token immediately preceding
+// beforeIndex, skipping whitespace. Identifier-like tokens are returned as a
+// whole; punctuation tokens are returned as a single byte.
+func previousToken(source []byte, beforeIndex int) (int, int) {
+	index := beforeIndex - 1
+	for index >= 0 && isWhitespace(source[index]) {
+		index--
+	}
+	if index < 0 {
+		return -1, -1
+	}
+
+	if isIdentifierChar(source[index]) {
+		end := index + 1
+		for index >= 0 && isIdentifierChar(source[index]) {
+			index--
+		}
+		return index + 1, end
+	}
+
+	return index, index + 1
+}
+
+// isBuiltinTypeToken reports whether token is one of C3's lowercase builtin
+// type names. Lowercase user expressions are intentionally excluded from the
+// named-array-size rewrite unless they are in this closed set.
+func isBuiltinTypeToken(token string) bool {
+	switch token {
+	case "void", "bool", "char", "ichar", "short", "ushort", "int", "uint", "long", "ulong",
+		"int128", "uint128", "float", "double", "float16", "bfloat", "float128", "iptr",
+		"uptr", "sz", "usz", "fault", "any", "typeid", "untypedlist":
+		return true
+	default:
+		return false
+	}
 }
 
 // matchingCloseParen returns the closing parenthesis for the function signature

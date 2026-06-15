@@ -257,7 +257,6 @@ func (p *Parser) ParseSymbols(doc *document.Document) (symbols_table.UnitModules
 
 	// Try to resolve as many types as possible
 	//p.resolveTypes(&parsedModules)
-
 	return parsedModules, pendingToResolve
 }
 

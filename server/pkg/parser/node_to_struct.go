@@ -89,10 +89,17 @@ func (p *Parser) nodeToStruct(node *sitter.Node, currentModule *idx.Module, docI
 func (p *Parser) parse_struct_body(bodyNode *sitter.Node, currentModule *idx.Module, docId *string, sourceCode []byte) ([]*idx.StructMember, []idx.Type) {
 	structFields := make([]*idx.StructMember, 0)
 	membersNeedingSubtypingResolve := []idx.Type{}
+	var lastDocComment *idx.DocComment
 
 	// Iterate through struct_member_declaration nodes
 	for i := 0; i < int(bodyNode.ChildCount()); i++ {
 		memberNode := bodyNode.Child(i)
+		if memberNode.Type() == "doc_comment" {
+			docComment := p.nodeToDocComment(memberNode, sourceCode)
+			lastDocComment = &docComment
+			continue
+		}
+
 		isInline := false
 		isSubStruct := false
 
@@ -107,12 +114,17 @@ func (p *Parser) parse_struct_body(bodyNode *sitter.Node, currentModule *idx.Mod
 		var identifiersRange []idx.Range
 		var innerStructBody []*idx.StructMember
 		var innerMembersNeedingSubtypingResolve []idx.Type
+		var memberDocComment *idx.DocComment
 
 		// Iterate through children of struct_member_declaration
 		for x := 0; x < int(memberNode.ChildCount()); x++ {
 			n := memberNode.Child(x)
 			// fmt.Println("child:", n.Type(), "::", memberNode.Content(sourceCode))
 			switch n.Type() {
+			case "doc_comment":
+				docComment := p.nodeToDocComment(n, sourceCode)
+				memberDocComment = &docComment
+
 			case "type":
 				fieldType = p.typeNodeToType(n, currentModule, sourceCode)
 				if isInline {
@@ -152,6 +164,11 @@ func (p *Parser) parse_struct_body(bodyNode *sitter.Node, currentModule *idx.Mod
 			}
 		}
 
+		docComment := memberDocComment
+		if docComment == nil {
+			docComment = lastDocComment
+		}
+
 		if isSubStruct {
 			if len(identifier) > 0 {
 				structMember := idx.NewSubstructMember(identifier, innerStructBody, currentModule.GetModuleString(), *docId, identifiersRange[0])
@@ -159,6 +176,11 @@ func (p *Parser) parse_struct_body(bodyNode *sitter.Node, currentModule *idx.Mod
 			} else {
 				// Inline member
 				for _, member := range innerStructBody {
+					if member.IsStruct() {
+						structFields = append(structFields, member)
+						continue
+					}
+
 					inlineMember := idx.NewInlineSubtype(
 						member.GetName(),
 						*member.GetType(),
@@ -179,6 +201,9 @@ func (p *Parser) parse_struct_body(bodyNode *sitter.Node, currentModule *idx.Mod
 					*docId,
 					identifiersRange[y],
 				)
+				if docComment != nil {
+					structMember.SetDocComment(docComment)
+				}
 				structFields = append(structFields, &structMember)
 			}
 		} else if isInline {
@@ -191,6 +216,9 @@ func (p *Parser) parse_struct_body(bodyNode *sitter.Node, currentModule *idx.Mod
 					*docId,
 					identifiersRange[0],
 				)
+				if docComment != nil {
+					structMember.SetDocComment(docComment)
+				}
 				structFields = append(structFields, &structMember)
 			}
 		} else if len(identifier) > 0 {
@@ -202,9 +230,14 @@ func (p *Parser) parse_struct_body(bodyNode *sitter.Node, currentModule *idx.Mod
 				*docId,
 				identifiersRange[0],
 			)
+			if docComment != nil {
+				structMember.SetDocComment(docComment)
+			}
 
 			structFields = append(structFields, &structMember)
 		}
+
+		lastDocComment = nil
 	}
 
 	return structFields, membersNeedingSubtypingResolve

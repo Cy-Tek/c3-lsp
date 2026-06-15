@@ -1158,6 +1158,112 @@ func TestExtractSymbols_constdef(t *testing.T) {
 	assert.Equal(t, findRange(source, "RETURN"), constdef.GetConstant("RETURN").GetIdRange())
 }
 
+// TestExtractSymbols_keeps_declarations_after_nextcase guards project indexing
+// for lexer-style switch fallthrough functions.
+//
+// The parser does not need to understand every statement in the function body
+// to build a useful symbol surface, but it must recover at the next top-level
+// declaration. Otherwise valid declarations after a `nextcase;` branch vanish
+// from hover, definition, and completion.
+func TestExtractSymbols_keeps_declarations_after_nextcase(t *testing.T) {
+	source := `module lexer;
+
+struct Before
+{
+	int value;
+}
+
+fn void scan(char c)
+{
+	switch (c)
+	{
+		case '$':
+			nextcase;
+		default:
+			return;
+	}
+}
+
+struct After
+{
+	int value;
+}`
+
+	doc := document.NewDocument("docid", source)
+	parser := createParser()
+	parsedSymbols, _ := parser.ParseSymbols(&doc)
+
+	module := parsedSymbols.Get("lexer")
+	_, beforeOK := module.Structs["Before"]
+	_, afterOK := module.Structs["After"]
+	assert.True(t, beforeOK, "before struct should be indexed")
+	assert.True(t, afterOK, "structs after nextcase should be indexed: %v", module.Structs)
+}
+
+// TestExtractSymbols_keeps_declarations_after_explicit_self_default_param
+// guards lexer-style receiver methods such as:
+//
+//	fn char Lexer.peek(Lexer* self, sz ahead = 0) @inline
+//
+// Even when a function signature uses an explicit pointer receiver parameter
+// and a defaulted argument, later top-level declarations must remain visible to
+// project indexing.
+func TestExtractSymbols_keeps_declarations_after_explicit_self_default_param(t *testing.T) {
+	source := `module lexer;
+
+struct Lexer
+{
+	String buffer;
+	int index;
+}
+
+fn bool is_all_upper(String text)
+{
+	bool has_alpha = false;
+	if (text == "_") return false;
+
+	for (usz i = 0; i < text.len; i++)
+	{
+		char c = text[i];
+		if (c >= 'a' && c <= 'z') return false;
+		if ((c >= 'A' && c <= 'Z') || c == '_') has_alpha = true;
+	}
+	return has_alpha;
+}
+
+fn char Lexer.peek(Lexer* self, sz ahead = 0) @inline
+{
+	if (self.index + ahead >= self.buffer.len) return 0;
+	return self.buffer[self.index + ahead];
+}
+
+struct ContractLexer
+{
+	Lexer lexer;
+}`
+
+	doc := document.NewDocument("docid", source)
+	parser := createParser()
+	parsedSymbols, _ := parser.ParseSymbols(&doc)
+
+	module := parsedSymbols.Get("lexer")
+	_, lexerOK := module.Structs["Lexer"]
+	_, contractLexerOK := module.Structs["ContractLexer"]
+	assert.True(t, lexerOK, "before struct should be indexed")
+	assert.True(t, contractLexerOK, "structs after explicit self/default parameter methods should be indexed: %v", module.Structs)
+	assert.Contains(t, functionNames(module.ChildrenFunctions), "Lexer.peek")
+}
+
+// functionNames returns the indexed names of functions in declaration order for
+// tests that need readable failure output from module.ChildrenFunctions.
+func functionNames(functions []*idx.Function) []string {
+	names := make([]string, 0, len(functions))
+	for _, function := range functions {
+		names = append(names, function.GetName())
+	}
+	return names
+}
+
 // TestParser_acceptsC3_08GenericDeclarationForms guards the parser refresh
 // against common C3 0.8 generic declarations that do not yet have full symbol
 // modeling in the MVP.

@@ -8,6 +8,7 @@ import (
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	idx "github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFindsGlobalStructs(t *testing.T) {
@@ -83,6 +84,38 @@ fn void MyStruct.init(&self)
 		assert.Equal(t, "MyStruct", found.GetName())
 		assert.Equal(t, []string{"MyInterface", "MySecondInterface"}, found.GetInterfaces())
 	})
+}
+
+func TestParseStructMemberDocComments(t *testing.T) {
+	source := `module x;
+
+struct Registry {
+	<*
+	Keep track of how many entities were added to the scene.
+	*>
+	int num_entities;
+
+	<*
+	List of component pools.
+	*>
+	int component_pools;
+}`
+	doc := document.NewDocument("docId", source)
+	parser := createParser()
+
+	symbols, _ := parser.ParseSymbols(&doc)
+
+	found := symbols.Get("x").Structs["Registry"]
+	require.NotNil(t, found)
+	require.Len(t, found.GetMembers(), 2)
+
+	assert.Equal(t, "num_entities", found.GetMembers()[0].GetName())
+	require.NotNil(t, found.GetMembers()[0].GetDocComment())
+	assert.Equal(t, "Keep track of how many entities were added to the scene.", found.GetMembers()[0].GetDocComment().GetBody())
+
+	assert.Equal(t, "component_pools", found.GetMembers()[1].GetName())
+	require.NotNil(t, found.GetMembers()[1].GetDocComment())
+	assert.Equal(t, "List of component pools.", found.GetMembers()[1].GetDocComment().GetBody())
 }
 
 func TestParses_substructs(t *testing.T) {
@@ -190,6 +223,48 @@ struct Foo {
 	assert.Equal(t, "int", member.GetType().GetName())
 	assert.Equal(t, idx.NewRange(4, 8, 4, 13), member.GetIdRange())
 	assert.Same(t, found.Children()[0], member)
+}
+
+func TestParses_named_substructs_inside_anonymous_union(t *testing.T) {
+	source := `module x;
+struct TypeExpr
+{
+	union
+	{
+		struct unresolved
+		{
+			StringID name;
+		}
+
+		struct generic
+		{
+			Node*[] params;
+		}
+	}
+}`
+	docId := "docId"
+	doc := document.NewDocument(docId, source)
+	parser := createParser()
+
+	symbols, _ := parser.ParseSymbols(&doc)
+
+	found := symbols.Get("x").Structs["TypeExpr"]
+	require.NotNil(t, found)
+	require.Len(t, found.GetMembers(), 2)
+
+	unresolved := found.GetMembers()[0]
+	require.True(t, unresolved.IsStruct(), "anonymous union should preserve named substruct members")
+	assert.Equal(t, "unresolved", unresolved.GetName())
+	require.Len(t, unresolved.Substruct().Get().GetMembers(), 1)
+	assert.Equal(t, "name", unresolved.Substruct().Get().GetMembers()[0].GetName())
+	assert.Equal(t, "StringID", unresolved.Substruct().Get().GetMembers()[0].GetType().String())
+
+	generic := found.GetMembers()[1]
+	require.True(t, generic.IsStruct(), "anonymous union should preserve named substruct members")
+	assert.Equal(t, "generic", generic.GetName())
+	require.Len(t, generic.Substruct().Get().GetMembers(), 1)
+	assert.Equal(t, "params", generic.Substruct().Get().GetMembers()[0].GetName())
+	assert.Equal(t, "Node*[]", generic.Substruct().Get().GetMembers()[0].GetType().String())
 }
 
 func TestParse_struct_with_anonymous_bitstructs(t *testing.T) {
