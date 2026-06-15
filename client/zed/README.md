@@ -11,8 +11,8 @@ The marketplace `c3` extension currently pins `tree-sitter-c3` to
 `ERROR`/`block_comment_text` starting at `List{String}` in the `Logger` struct,
 which causes Zed highlighting to stop for the rest of the file.
 
-This extension pins `tree-sitter-c3` to
-`9b4eebce4e8b367acb9d5267f04358d5888b3829` (`v0.10.0`) and uses the matching
+This extension started by pinning `tree-sitter-c3` to
+`9b4eebce4e8b367acb9d5267f04358d5888b3829` (`v0.10.0`) and using the matching
 highlight and indentation queries from that grammar revision. The newer grammar
 parses the same `logger.c3` file through EOF without errors, and the indentation
 query gives Zed block, delimiter, switch, case, comment, and string indentation
@@ -20,6 +20,15 @@ rules instead of falling back to generic indentation. The query keeps the
 upstream C3 structure captures and adds Zed-style delimiter regions for braces,
 brackets, and parentheses so Enter after lines such as `) @inline {` indents
 inside the new block.
+
+For local development, the grammar now points at
+`file:///Users/cy-tek/projects/c3/c3-lsp/assets/tree-sitter-c3` revision
+`fbeef9422740e3a8b1ce8bc6874e997e05ed8677`. That local grammar commit adds a
+recovery alternative for incomplete field access, so a buffer ending a line with
+`self.entity_component_signatures.` produces only a local missing-semicolon
+recovery instead of turning the rest of the document into an `ERROR` node. That
+keeps syntax highlighting alive after the edit point and lets Zed keep asking
+the LSP for member completion.
 
 ## Local c3-lsp Settings
 
@@ -55,3 +64,9 @@ env XDG_CACHE_HOME=/tmp/tree-sitter-cache tree-sitter parse /Users/cy-tek/projec
 env XDG_CACHE_HOME=/tmp/tree-sitter-cache tree-sitter highlight --check /Users/cy-tek/projects/c3/game_engine_2d/src/logger.c3
 env XDG_CACHE_HOME=/tmp/tree-sitter-cache tree-sitter query client/zed/languages/c3/indents.scm /Users/cy-tek/projects/c3/game_engine_2d/src/logger.c3
 ```
+
+For the trailing-dot recovery case, insert `self.entity_component_signatures.`
+into `/Users/cy-tek/projects/c3/game_engine_2d/src/ecs/registry.c3` at the
+completion point and verify that parsing reports only a local `MISSING ";"`
+instead of an `ERROR`, and that highlighting continues through
+`Registry.has_component`, `Registry.get_component`, and the test declarations.

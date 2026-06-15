@@ -12,8 +12,8 @@ kind = "Rust"
 version = "0.1.0"
 
 [grammars.c3]
-repository = "https://github.com/c3lang/tree-sitter-c3"
-rev = "9b4eebce4e8b367acb9d5267f04358d5888b3829"
+repository = "file:///Users/cy-tek/projects/c3/c3-lsp/assets/tree-sitter-c3"
+rev = "fbeef9422740e3a8b1ce8bc6874e997e05ed8677"
 
 [language_servers.c3]
 name = "c3-lsp"
