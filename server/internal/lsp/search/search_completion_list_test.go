@@ -423,6 +423,25 @@ fn void Game.destroy(&self) {
 		"Game.render",
 		"Game.destroy",
 	)
+
+	for _, item := range completionList {
+		if item.Label != "Game.render" {
+			continue
+		}
+
+		textEdit, ok := item.TextEdit.(protocol.TextEdit)
+		require.True(t, ok, "Game.render should insert only the method name after self.")
+		assert.Equal(t, "render", textEdit.NewText)
+		assert.Equal(
+			t,
+			protocol_utils.NewLSPRange(uint32(position.Line), uint32(position.Character), uint32(position.Line), uint32(position.Character)),
+			textEdit.Range,
+			"bare-dot method completion should insert at the cursor without replacing text past the cursor",
+		)
+		return
+	}
+
+	t.Fatalf("completion %q was not found in %v", "Game.render", completionList)
 }
 
 func TestBuildCompletionList_bare_dot_method_self_in_short_function_suggests_methods(t *testing.T) {
@@ -2156,7 +2175,7 @@ func TestBuildCompletionList_struct_suggest_all_its_members(t *testing.T) {
 			FilterText: cast.ToPtr("toCircle"),
 			TextEdit: protocol.TextEdit{
 				NewText: "toCircle",
-				Range:   protocol_utils.NewLSPRange(6, 7, 6, 8),
+				Range:   protocol_utils.NewLSPRange(6, 7, 6, 7),
 			},
 			Detail:        cast.ToPtr("fn void()"),
 			Documentation: asMarkdown("member doc"),
@@ -2234,7 +2253,7 @@ func TestBuildCompletionList_struct_suggest_members_of_substruct(t *testing.T) {
 			FilterText: cast.ToPtr("toHex"),
 			TextEdit: protocol.TextEdit{
 				NewText: "toHex",
-				Range:   protocol_utils.NewLSPRange(6, 13, 6, 14),
+				Range:   protocol_utils.NewLSPRange(6, 13, 6, 13),
 			},
 			Detail: cast.ToPtr("fn uint(Color* color)"),
 		},
@@ -2531,7 +2550,7 @@ clr.asso`,
 						FilterText: cast.ToPtr("transparentize"),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
-							Range:   protocol_utils.NewLSPRange(4, 12, 4, 13),
+							Range:   protocol_utils.NewLSPRange(4, 12, 4, 12),
 						},
 						Detail: cast.ToPtr("fn Color(Color self)"),
 					},
@@ -2564,7 +2583,7 @@ green.`,
 						FilterText: cast.ToPtr("transparentize"),
 						TextEdit: protocol.TextEdit{
 							NewText: "transparentize",
-							Range:   protocol_utils.NewLSPRange(5, 6, 5, 7),
+							Range:   protocol_utils.NewLSPRange(5, 6, 5, 6),
 						},
 						Detail: cast.ToPtr("fn Color(Color self)"),
 					},
@@ -3218,7 +3237,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
-						Range:   protocol_utils.NewLSPRange(19, 2, 19, 3),
+						Range:   protocol_utils.NewLSPRange(19, 2, 19, 2),
 					},
 					Documentation: asMarkdown("Fight it")},
 			}},
@@ -3270,7 +3289,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
-						Range:   protocol_utils.NewLSPRange(22, 2, 22, 3),
+						Range:   protocol_utils.NewLSPRange(22, 2, 22, 2),
 					},
 					Documentation: asMarkdown("Fight it")},
 			}},
@@ -3303,7 +3322,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("doer"),
 					TextEdit: protocol.TextEdit{
 						NewText: "doer",
-						Range:   protocol_utils.NewLSPRange(19, 2, 19, 3),
+						Range:   protocol_utils.NewLSPRange(19, 2, 19, 2),
 					},
 					Documentation: nil},
 			}},
@@ -3336,7 +3355,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("doer"),
 					TextEdit: protocol.TextEdit{
 						NewText: "doer",
-						Range:   protocol_utils.NewLSPRange(22, 2, 22, 3),
+						Range:   protocol_utils.NewLSPRange(22, 2, 22, 2),
 					},
 					Documentation: nil},
 			}},
@@ -3387,7 +3406,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
-						Range:   protocol_utils.NewLSPRange(19, 2, 19, 3),
+						Range:   protocol_utils.NewLSPRange(19, 2, 19, 2),
 					},
 					Documentation: asMarkdown("Fight it")},
 			}},
@@ -3439,7 +3458,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
-						Range:   protocol_utils.NewLSPRange(20, 2, 20, 3),
+						Range:   protocol_utils.NewLSPRange(20, 2, 20, 2),
 					},
 					Documentation: asMarkdown("Fight it")},
 			}},
@@ -3506,7 +3525,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("fight"),
 					TextEdit: protocol.TextEdit{
 						NewText: "fight",
-						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
+						Range:   protocol_utils.NewLSPRange(26, 2, 26, 2),
 					},
 					Documentation: asMarkdown("Fight it")},
 			}},
@@ -3610,7 +3629,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 					FilterText: cast.ToPtr("doer"),
 					TextEdit: protocol.TextEdit{
 						NewText: "doer",
-						Range:   protocol_utils.NewLSPRange(26, 2, 26, 3),
+						Range:   protocol_utils.NewLSPRange(26, 2, 26, 2),
 					},
 					Documentation: nil},
 			}},

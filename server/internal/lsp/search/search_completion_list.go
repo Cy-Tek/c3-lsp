@@ -653,17 +653,22 @@ func completionItemForIndexable(s symbols.Indexable) protocol.CompletionItem {
 
 // methodCompletionReplacementRange returns the access-member range overwritten
 // when inserting a method name. Methods are stored as `Type.method`, but member
-// completion should insert only `method` after the receiver separator.
+// completion should insert only `method` after the receiver separator. For a
+// bare separator such as `self.`, there is no typed method prefix to replace, so
+// the range must be an empty insertion point immediately after the separator;
+// clients such as Zed reject method completions when that range extends past the
+// current cursor.
 func methodCompletionReplacementRange(symbolToSearch sourcecode.Word) protocol.Range {
 	if !symbolToSearch.IsSeparator() {
 		return symbolToSearch.TextRange().ToLSP()
 	}
 
+	separatorEnd := symbolToSearch.TextRange().End
 	return protocol_utils.NewLSPRange(
-		uint32(symbolToSearch.PrevAccessPath().TextRange().Start.Line),
-		uint32(symbolToSearch.PrevAccessPath().TextRange().End.Character+1),
-		uint32(symbolToSearch.PrevAccessPath().TextRange().Start.Line),
-		uint32(symbolToSearch.PrevAccessPath().TextRange().End.Character+2),
+		uint32(separatorEnd.Line),
+		uint32(separatorEnd.Character),
+		uint32(separatorEnd.Line),
+		uint32(separatorEnd.Character),
 	)
 }
 
