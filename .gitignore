@@ -10,6 +10,8 @@ parser/chumsky
 server/internal/parser
 server/bin
 server/smoke
+client/zed/extension.wasm
+client/zed/grammars/
 client/zed/target/
 dist/
 docs/help

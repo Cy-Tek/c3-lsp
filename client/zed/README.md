@@ -13,8 +13,10 @@ which causes Zed highlighting to stop for the rest of the file.
 
 This extension pins `tree-sitter-c3` to
 `9b4eebce4e8b367acb9d5267f04358d5888b3829` (`v0.10.0`) and uses the matching
-highlight query from that grammar revision. The newer grammar parses the same
-`logger.c3` file through EOF without errors.
+highlight and indentation queries from that grammar revision. The newer grammar
+parses the same `logger.c3` file through EOF without errors, and the indentation
+query gives Zed block, list, call, parameter, switch, case, comment, and string
+indentation rules instead of falling back to generic indentation.
 
 ## Local c3-lsp Settings
 
@@ -48,4 +50,5 @@ From `assets/tree-sitter-c3`:
 ```sh
 env XDG_CACHE_HOME=/tmp/tree-sitter-cache tree-sitter parse /Users/cy-tek/projects/c3/game_engine_2d/src/logger.c3
 env XDG_CACHE_HOME=/tmp/tree-sitter-cache tree-sitter highlight --check /Users/cy-tek/projects/c3/game_engine_2d/src/logger.c3
+env XDG_CACHE_HOME=/tmp/tree-sitter-cache tree-sitter query client/zed/languages/c3/indents.scm /Users/cy-tek/projects/c3/game_engine_2d/src/logger.c3
 ```
