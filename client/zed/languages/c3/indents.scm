@@ -13,6 +13,18 @@
   (ct_switch_stmt)
 ] @indent.begin
 
+(_
+  "{"
+  "}" @end) @indent
+
+(_
+  "["
+  "]" @end) @indent
+
+(_
+  "("
+  ")" @end) @indent
+
 ([
   (case_stmt)
   (default_stmt)
@@ -48,20 +60,6 @@
 ] @indent.branch @indent.end
 
 "$else" @indent.branch
-
-([
-  (func_param_list)
-  (macro_param_list)
-  (enum_param_list)
-  (attribute_param_list)
-  (call_arg_list)
-  (paren_cond)
-  (for_cond)
-  (foreach_cond)
-  (paren_expr)
-] @indent.align
-  (#set! indent.open_delimiter "(")
-  (#set! indent.close_delimiter ")"))
 
 [
   (block_comment)

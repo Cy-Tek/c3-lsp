@@ -15,8 +15,11 @@ This extension pins `tree-sitter-c3` to
 `9b4eebce4e8b367acb9d5267f04358d5888b3829` (`v0.10.0`) and uses the matching
 highlight and indentation queries from that grammar revision. The newer grammar
 parses the same `logger.c3` file through EOF without errors, and the indentation
-query gives Zed block, list, call, parameter, switch, case, comment, and string
-indentation rules instead of falling back to generic indentation.
+query gives Zed block, delimiter, switch, case, comment, and string indentation
+rules instead of falling back to generic indentation. The query keeps the
+upstream C3 structure captures and adds Zed-style delimiter regions for braces,
+brackets, and parentheses so Enter after lines such as `) @inline {` indents
+inside the new block.
 
 ## Local c3-lsp Settings
 
