@@ -1,0 +1,13 @@
+[package]
+name = "zed_c3"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0"
+
+[lib]
+path = "src/c3.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"

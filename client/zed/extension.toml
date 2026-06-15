@@ -1,0 +1,23 @@
+id = "c3"
+name = "C3"
+version = "0.1.0"
+schema_version = 1
+description = "C3 language support backed by c3-lsp and the current tree-sitter-c3 grammar."
+repository = "https://github.com/pherrymason/c3-lsp"
+authors = ["c3-lsp contributors"]
+languages = ["languages/c3"]
+
+[lib]
+kind = "Rust"
+version = "0.1.0"
+
+[grammars.c3]
+repository = "https://github.com/c3lang/tree-sitter-c3"
+rev = "9b4eebce4e8b367acb9d5267f04358d5888b3829"
+
+[language_servers.c3]
+name = "c3-lsp"
+language = "C3"
+
+[language_servers.c3.language_ids]
+"C3" = "c3"

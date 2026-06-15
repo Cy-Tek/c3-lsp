@@ -10,5 +10,6 @@ parser/chumsky
 server/internal/parser
 server/bin
 server/smoke
+client/zed/target/
 dist/
 docs/help
