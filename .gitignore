@@ -3,10 +3,12 @@
 .hermes/
 .worktrees/
 *.log
+*.dSYM/
 assets
 tree-sitter-c3
 parser/chumsky
 server/internal/parser
 server/bin
+server/smoke
 dist/
 docs/help
