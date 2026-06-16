@@ -177,6 +177,21 @@ func BuildSearchBySymbolUnderCursor(doc *document.Document, docParsedModules sym
 	return sp
 }
 
+// BuildSearchByResolvedWord creates in-scope search parameters for a word that
+// was already recovered by a caller. This is used by completion paths that need
+// to search through a synthetic receiver token, such as the `[]` segment added
+// for indexed access, where re-scanning from a physical cursor position would
+// find punctuation inside the index expression instead of the semantic parent.
+func BuildSearchByResolvedWord(doc *document.Document, docParsedModules symbols_table.UnitModules, word sourcecode.Word, cursorPosition symbols.Position) SearchParams {
+	return SearchParams{
+		word:           word,
+		limitToDocId:   option.Some(doc.URI),
+		moduleInCursor: symbols.NewModulePathFromString(docParsedModules.FindContextModuleInCursorPosition(cursorPosition)),
+		scopeMode:      InScope,
+		trackedModules: make(map[string]int),
+	}
+}
+
 func BuildSearchBySymbolAtModule(symbol string, symbolModule string) SearchParams {
 	sp := SearchParams{
 		word: sourcecode.NewWord(symbol, symbols.NewRange(0, 0, 0, 0)),

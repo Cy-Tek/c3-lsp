@@ -103,6 +103,38 @@ func parseBodyWithCursor(body string) (string, symbols.Position) {
 	return cursorlessBody, position
 }
 
+func registerIndexedSignatureFixture(state *TestState, markedSource string) (string, symbols.Position) {
+	source, position := parseBodyWithCursor(markedSource)
+	state.registerDoc("registry.c3", source)
+	state.registerDoc("list.c3", `module std::collections::list <Type>;
+
+struct List
+{
+	Type* entries;
+}
+
+macro Type List.@item_at(&self, sz index) @operator([]) {}
+fn void List.set(&self, sz index, Type value) @operator([]=) {}
+fn sz List.len(&self) {}
+`)
+	state.registerDoc("bitset.c3", `module std::collections::bitset <SIZE>;
+
+struct BitSet
+{
+	uint data;
+}
+
+fn void BitSet.set(&self, sz i) {}
+fn bool BitSet.get(&self, sz i) {}
+`)
+	state.registerDoc("mem.c3", `module std::core::mem;
+
+macro void set(void* dst, char val, sz len) {}
+`)
+
+	return source, position
+}
+
 func createParser() p.Parser {
 	logger := &commonlog.MockLogger{}
 	return p.NewParser(logger)
@@ -122,10 +154,10 @@ func findNthRange(source string, text string, n int) symbols.Range {
 	if n < 1 {
 		return symbols.Range{}
 	}
-	
+
 	lines := splitLines(source)
 	occurrences := 0
-	
+
 	for lineIdx, line := range lines {
 		col := 0
 		for {
@@ -142,7 +174,7 @@ func findNthRange(source string, text string, n int) symbols.Range {
 			col += foundIdx + 1
 		}
 	}
-	
+
 	return symbols.Range{}
 }
 
@@ -153,19 +185,19 @@ func findRangeAfter(source string, text string, afterContext string) symbols.Ran
 	if contextIdx == -1 {
 		return symbols.Range{}
 	}
-	
+
 	afterSource := source[contextIdx+len(afterContext):]
 	textIdx := findInString(afterSource, text)
 	if textIdx == -1 {
 		return symbols.Range{}
 	}
-	
+
 	// Calculate position in original source
 	beforeText := source[:contextIdx+len(afterContext)+textIdx]
 	lines := splitLines(beforeText)
 	line := uint(len(lines) - 1)
 	col := uint(len(lines[len(lines)-1]))
-	
+
 	return symbols.NewRange(line, col, line, col+uint(len(text)))
 }
 

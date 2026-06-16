@@ -655,6 +655,29 @@ func TestExtractSymbols_StructMemberMacroWithArguments(t *testing.T) {
 		assert.Equal(t, idx.NewRange(0, 54, 0, 59), variable.GetDocumentRange())
 
 	})
+
+	t.Run("Finds capitalized compile-time type macro arguments", func(t *testing.T) {
+		source := `macro void UserStruct.@method(&self, $Type, Entity entity) {
+			return;
+		}`
+		docId := "docId"
+		doc := document.NewDocument(docId, source)
+		parser := createParser()
+		symbols, _ := parser.ParseSymbols(&doc)
+
+		fn := symbols.Get("docid").GetChildrenFunctionByName("UserStruct.@method")
+		assert.True(t, fn.IsSome(), "Method macro was not found")
+
+		variable := fn.Get().Variables["$Type"]
+		if !assert.NotNil(t, variable) {
+			return
+		}
+		assert.Equal(t, "$Type", variable.GetName())
+		assert.Equal(t, "", variable.GetType().String())
+		assert.Equal(t, idx.NewRange(0, 37, 0, 42), variable.GetIdRange())
+		assert.Equal(t, idx.NewRange(0, 37, 0, 42), variable.GetDocumentRange())
+		assert.NotContains(t, fn.Get().Variables, "$arg#1")
+	})
 }
 
 func TestExtractSymbols_FunctionsWithVariableArguments(t *testing.T) {

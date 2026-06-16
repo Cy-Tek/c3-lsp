@@ -179,6 +179,10 @@ func (s *Search) lexicalReceiverIndexableForAccess(
 	state *l.ProjectState,
 	symbolInPosition sourcecode.Word,
 ) option.Option[symbols.Indexable] {
+	if indexable := s.lexicalAccessPathIndexableForAccess(doc, cursorPos, state, symbolInPosition); indexable.IsSome() {
+		return indexable
+	}
+
 	receiverBeforeSymbol := previousAccessPath(symbolInPosition)
 	if receiverBeforeSymbol.IsNone() {
 		return option.None[symbols.Indexable]()
@@ -195,6 +199,163 @@ func (s *Search) lexicalReceiverIndexableForAccess(
 		if len(matches) > 0 {
 			return option.Some(resolveLexicalReceiverAlias(matches[0], state))
 		}
+	}
+
+	return option.None[symbols.Indexable]()
+}
+
+// lexicalAccessPathIndexableForAccess resolves a parser-fragile access path by
+// starting from the first receiver token's textual declaration and then walking
+// the already-scanned access-path segments semantically.
+//
+// This is the recovery path for incomplete chained member completion such as
+// `self.items[i].`, where the immediate receiver is the synthetic `[]` segment
+// and the ordinary lexical receiver lookup cannot infer a type for that token.
+// The function intentionally supports only the same narrow operations used by
+// incomplete member completion: struct/bitstruct fields and indexed access.
+func (s *Search) lexicalAccessPathIndexableForAccess(
+	doc *document.Document,
+	cursorPos symbols.Position,
+	state *l.ProjectState,
+	symbolInPosition sourcecode.Word,
+) option.Option[symbols.Indexable] {
+	accessPath := symbolInPosition.AccessPath()
+	if len(accessPath) == 0 {
+		return option.None[symbols.Indexable]()
+	}
+
+	receiverType := lexicalReceiverSemanticTypeForBareAccess(doc, cursorPos, accessPath[0].Text())
+	if receiverType.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+
+	current := s.lexicalTypeDeclaration(receiverType.Get(), doc.URI, cursorPos, state)
+	if current.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+
+	moduleName := ""
+	if currentModule := currentModuleAtPosition(doc.URI, cursorPos, state); currentModule.IsSome() {
+		moduleName = currentModule.Get().GetModuleString()
+	}
+
+	receiverValue := symbols.NewVariable(
+		accessPath[0].Text(),
+		receiverType.Get(),
+		current.Get().GetModuleString(),
+		doc.URI,
+		accessPath[0].TextRange(),
+		accessPath[0].TextRange(),
+	)
+	symbolsHierarchy := []symbols.Indexable{&receiverValue, current.Get()}
+	indexable := current.Get()
+
+	for _, segment := range accessPath[1:] {
+		var next option.Option[symbols.Indexable]
+		if segment.Text() == "[]" {
+			next = s.indexedAccessElementValue(indexable, segment, doc.URI, state, symbolsHierarchy)
+		} else {
+			next = s.lexicalMemberIndexable(indexable, segment, doc.URI, moduleName, state, symbolsHierarchy)
+		}
+		if next.IsNone() {
+			return option.None[symbols.Indexable]()
+		}
+
+		indexable = next.Get()
+		symbolsHierarchy = appendResolutionContext(symbolsHierarchy, indexable)
+		if resolved := s.resolveLexicalAccessIndexable(indexable, doc.URI, moduleName, state, symbolsHierarchy); resolved.IsSome() {
+			indexable = resolved.Get()
+			symbolsHierarchy = appendResolutionContext(symbolsHierarchy, indexable)
+		}
+	}
+
+	return option.Some(indexable)
+}
+
+// lexicalTypeDeclaration finds the indexed declaration for a lexical type while
+// preserving the import and project-wide fallback behavior used by the simpler
+// lexical receiver path.
+func (s *Search) lexicalTypeDeclaration(receiverType symbols.Type, docId string, cursorPos symbols.Position, state *l.ProjectState) option.Option[symbols.Indexable] {
+	typeName := receiverType.GetName()
+	if typeName == "" {
+		return option.None[symbols.Indexable]()
+	}
+	if receiverType.GetModule() != "" {
+		typeName = receiverType.GetModule() + "::" + typeName
+	}
+
+	for _, fqn := range lexicalReceiverTypeCandidates(typeName, docId, cursorPos, state) {
+		matches := state.SearchByFQN(fqn)
+		if len(matches) > 0 {
+			return option.Some(resolveLexicalReceiverAlias(matches[0], state))
+		}
+	}
+
+	return option.None[symbols.Indexable]()
+}
+
+// lexicalMemberIndexable resolves one field segment while preserving the member
+// in symbolsHierarchy so later generic substitution can still see container
+// arguments such as `List{Signature}`.
+func (s *Search) lexicalMemberIndexable(
+	parent symbols.Indexable,
+	segment sourcecode.Word,
+	docId string,
+	moduleName string,
+	state *l.ProjectState,
+	symbolsHierarchy []symbols.Indexable,
+) option.Option[symbols.Indexable] {
+	switch typedParent := parent.(type) {
+	case *symbols.Struct:
+		for _, member := range typedParent.GetMembers() {
+			if member.GetName() != segment.Text() {
+				continue
+			}
+			if member.GetType().IsGenericArgument() {
+				member = member.WithType(s.resolveType(*member.GetType(), symbolsHierarchy, state))
+			}
+			if member.IsStruct() {
+				if substruct := member.Substruct(); substruct.IsSome() {
+					return option.Some[symbols.Indexable](substruct.Get())
+				}
+			}
+
+			return option.Some[symbols.Indexable](member)
+		}
+
+	case *symbols.Bitstruct:
+		for _, member := range typedParent.Members() {
+			if member.GetName() == segment.Text() {
+				return option.Some[symbols.Indexable](member)
+			}
+		}
+	}
+
+	return option.None[symbols.Indexable]()
+}
+
+// resolveLexicalAccessIndexable unwraps variables, aliases, distincts, and
+// function return values reached by lexical access recovery until an inspectable
+// declaration is found. It mirrors the lightweight type-resolution loop used by
+// parser-backed parent lookup without changing member-readability decisions.
+func (s *Search) resolveLexicalAccessIndexable(
+	indexable symbols.Indexable,
+	docId string,
+	moduleName string,
+	state *l.ProjectState,
+	symbolsHierarchy []symbols.Indexable,
+) option.Option[symbols.Indexable] {
+	for protect := 0; protect < 1000; protect++ {
+		if isInspectable(indexable) {
+			return option.Some(indexable)
+		}
+
+		resolved := s.resolve(indexable, docId, moduleName, state, symbolsHierarchy, FindDebugger{})
+		if resolved == nil {
+			return option.None[symbols.Indexable]()
+		}
+		indexable = resolved
+		symbolsHierarchy = appendResolutionContext(symbolsHierarchy, indexable)
 	}
 
 	return option.None[symbols.Indexable]()

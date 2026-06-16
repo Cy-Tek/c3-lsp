@@ -60,6 +60,7 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 	gettingModule := false
 	ignoreSymbol := false
 	insideParenthesis := 0
+	insideIndex := 0
 
 	wb := NewWordBuilderE()
 	var accessPath []Word
@@ -84,12 +85,12 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 
 		// Just ignore content inside parenthesis
 		if symbolPattern.MatchString(symbol) {
-			if gettingAccess && insideParenthesis == 0 /*!ignoreSymbol*/ {
+			if gettingAccess && insideParenthesis == 0 && insideIndex == 0 /*!ignoreSymbol*/ {
 				accessPath = append([]Word{{
 					text:      symbol,
 					textRange: posRange,
 				}}, accessPath...)
-			} else if gettingModule && insideParenthesis == 0 /*!ignoreSymbol*/ {
+			} else if gettingModule && insideParenthesis == 0 && insideIndex == 0 /*!ignoreSymbol*/ {
 				modulePath = append([]Word{{
 					text:      symbol,
 					textRange: posRange,
@@ -119,6 +120,20 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 			} else if symbol == ":" {
 				gettingAccess = false
 				gettingModule = true
+			} else if gettingAccess && symbol == "]" {
+				if insideIndex == 0 {
+					accessPath = append([]Word{{
+						text:      "[]",
+						textRange: posRange,
+					}}, accessPath...)
+				}
+				ignoreSymbol = true
+				insideIndex++
+			} else if gettingAccess && symbol == "[" && insideIndex > 0 {
+				insideIndex--
+				if insideIndex == 0 && insideParenthesis == 0 {
+					ignoreSymbol = false
+				}
 			} else if gettingAccess && symbol == "(" {
 				insideParenthesis--
 				if insideParenthesis < 0 {
@@ -126,15 +141,18 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 					// encloses our cursor (e.g. `foo(b.` — we just
 					// passed the `(` before `b`). Everything before
 					// this point is irrelevant, so stop scanning.
-					break
+					if insideIndex == 0 {
+						break
+					}
+					insideParenthesis = 0
 				}
-				if insideParenthesis == 0 {
+				if insideParenthesis == 0 && insideIndex == 0 {
 					ignoreSymbol = false
 				}
 			} else if gettingAccess && symbol == ")" {
 				ignoreSymbol = true
 				insideParenthesis++
-			} else if insideParenthesis > 0 {
+			} else if insideParenthesis > 0 || insideIndex > 0 {
 
 			} else {
 				// End

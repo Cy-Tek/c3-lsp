@@ -2,7 +2,6 @@ package symbols
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -53,24 +52,13 @@ func (d Def) GetHoverInfo() string {
 		return fmt.Sprintf("def %s = %s", d.Name, d.resolvesTo)
 	}
 
-	resolvesTo := d.resolvesToType.Get().String()
-
-	// TODO: Maybe this should be moved to 'String()' or some other type method
-	if len(d.resolvesToType.Get().genericArguments) > 0 {
-		genericNames := []string{}
-		for _, generic := range d.resolvesToType.Get().genericArguments {
-			genericNames = append(genericNames, generic.String())
-		}
-		resolvesTo += "(<" + strings.Join(genericNames, ", ") + ">)"
-	}
-
-	return fmt.Sprintf("def %s = %s", d.Name, resolvesTo)
+	return fmt.Sprintf("def %s = %s", d.Name, d.resolvesToType.Get().String())
 }
 
 func (d Def) GetCompletionDetail() string {
 	if d.resolvesToType.IsSome() {
 		return "Type"
-	} else if strings.HasPrefix(d.Name, "@") {
+	} else if len(d.Name) > 0 && d.Name[0] == '@' {
 		return "Alias for macro '" + d.resolvesTo + "'"
 	} else {
 		// No semantic information

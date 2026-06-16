@@ -2,6 +2,7 @@ package sourcecode
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/pherrymason/c3-lsp/pkg/symbols"
@@ -50,6 +51,42 @@ func Test_SourceCode_SymbolInPosition_finds_symbol(t *testing.T) {
 				list = append(list, m.Text())
 			}
 			assert.Equal(t, tt.expModulePath, list)
+		})
+	}
+}
+
+func Test_SourceCode_SymbolInPosition_preserves_indexed_access_path(t *testing.T) {
+	cases := []struct {
+		source        string
+		symbol        string
+		expAccessPath []string
+	}{
+		{
+			source:        "self.entity_component_signatures[entity.id].set(COMPONENT_ID);",
+			symbol:        "set",
+			expAccessPath: []string{"self", "entity_component_signatures", "[]"},
+		},
+		{
+			source:        "systems[ids[index]].entries[entity.id].set(COMPONENT_ID);",
+			symbol:        "set",
+			expAccessPath: []string{"systems", "[]", "entries", "[]"},
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.source, func(t *testing.T) {
+			unitModule := symbols_table.UnitModules{}
+			source := NewSourceCode(tt.source)
+			position := symbols.NewPosition(0, uint(strings.Index(tt.source, tt.symbol)+1))
+
+			result := source.SymbolInPosition(position, &unitModule)
+
+			assert.Equal(t, tt.symbol, result.Text())
+			var accessPath []string
+			for _, word := range result.AccessPath() {
+				accessPath = append(accessPath, word.Text())
+			}
+			assert.Equal(t, tt.expAccessPath, accessPath)
 		})
 	}
 }

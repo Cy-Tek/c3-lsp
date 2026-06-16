@@ -4556,6 +4556,48 @@ fn void Logger.log(&self, String message, args...) {
 	assertCompletionKind(t, completionList, "args", protocol.CompletionItemKindVariable)
 }
 
+func TestBuildCompletionList_emptyPrefixInsideMacroMethodBodySuggestsArguments(t *testing.T) {
+	complete := func(bodyLine string) []protocol.CompletionItem {
+		return filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct Entity
+{
+	int id;
+}
+
+struct Registry
+{
+	int count;
+}
+
+macro void Registry.add_component(&self, $Type, Entity entity)
+{
+	` + bodyLine + `
+}`))
+	}
+
+	cases := []struct {
+		name     string
+		bodyLine string
+		labels   []string
+	}{
+		{name: "empty", bodyLine: "|||", labels: []string{"self", "$Type", "entity"}},
+		{name: "self prefix", bodyLine: "s|||", labels: []string{"self"}},
+		{name: "compile-time type prefix", bodyLine: "$T|||", labels: []string{"$Type"}},
+		{name: "entity prefix", bodyLine: "ent|||", labels: []string{"entity"}},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			completionList := complete(tt.bodyLine)
+			assertCompletionLabels(t, completionList, tt.labels...)
+			for _, label := range tt.labels {
+				assertCompletionKind(t, completionList, label, protocol.CompletionItemKindVariable)
+			}
+		})
+	}
+}
+
 func TestBuildCompletionList_emptyPrefixInsideUnclosedMethodBodySuggestsParameters(t *testing.T) {
 	t.Run("at end of file", func(t *testing.T) {
 		completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
@@ -4683,6 +4725,48 @@ func TestBuildCompletionList_self_generic_field_dot_trigger_suggests_container_m
 	assert.Contains(t, labels, "List.init", "expected imported generic methods, got: %v", completionList)
 	assert.Contains(t, labels, "List.free", "expected imported generic methods, got: %v", completionList)
 	assert.NotContains(t, labels, "input_storage", "expected member completion without unrelated scope fallback, got: %v", completionList)
+}
+
+func TestBuildCompletionList_indexed_generic_field_dot_suggests_element_methods(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	_, position := registerIndexedSignatureFixture(&state, `module ge2d::ecs;
+import std::collections::list;
+import std::collections::bitset;
+import std::core::mem;
+
+const int MAX_COMPONENTS = 64;
+alias Signature = bitset::BitSet{MAX_COMPONENTS};
+
+struct Entity
+{
+	int id;
+}
+
+struct Registry
+{
+	List{Signature} entity_component_signatures;
+}
+
+macro void Registry.add_component(&self, Entity entity)
+{
+	self.entity_component_signatures[entity.id].|||
+}`)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "registry.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+	labels := completionLabelsByKind(completionList)
+
+	assert.Contains(t, labels, "BitSet.set", "expected indexed Signature to expose BitSet.set, got: %v", completionList)
+	assert.Contains(t, labels, "BitSet.get", "expected indexed Signature to expose BitSet.get, got: %v", completionList)
+	assert.NotContains(t, labels, "set", "expected member completion without std::core::mem fallback, got: %v", completionList)
+	assert.NotContains(t, labels, "Registry", "expected member completion without unrelated scope fallback, got: %v", completionList)
 }
 
 func TestBuildCompletionList_optional_try_alias_completion_uses_unwrapped_type(t *testing.T) {
@@ -7584,10 +7668,16 @@ func TestPatchIncompleteStatementAtCursor(t *testing.T) {
 			shouldPatch:    true,
 		},
 		{
-			name:           "plain identifier line is not patched",
+			name:           "plain identifier prefix is terminated",
 			source:         "windo|||\nRenderer* renderer;",
-			expectedSource: "windo\nRenderer* renderer;",
-			shouldPatch:    false,
+			expectedSource: "windo;\nRenderer* renderer;",
+			shouldPatch:    true,
+		},
+		{
+			name:           "compile-time type prefix is normalized and terminated",
+			source:         "$T|||\nRenderer* renderer;",
+			expectedSource: "_T;\nRenderer* renderer;",
+			shouldPatch:    true,
 		},
 	}
 

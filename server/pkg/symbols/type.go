@@ -153,6 +153,15 @@ func (t *Type) IsPointer() bool {
 }
 
 func (t Type) String() string {
+	typeName := t.name
+	if len(t.genericArguments) > 0 {
+		genericNames := make([]string, 0, len(t.genericArguments))
+		for _, generic := range t.genericArguments {
+			genericNames = append(genericNames, generic.String())
+		}
+		typeName += "{" + strings.Join(genericNames, ", ") + "}"
+	}
+
 	pointerStr := strings.Repeat("*", t.pointer)
 	optionalStr := ""
 	if t.optional {
@@ -168,7 +177,7 @@ func (t Type) String() string {
 		collectionStr += "]"
 	}
 
-	return fmt.Sprintf("%s%s%s%s", t.name, pointerStr, collectionStr, optionalStr)
+	return fmt.Sprintf("%s%s%s%s", typeName, pointerStr, collectionStr, optionalStr)
 }
 
 func NewTypeFromString(_type string, modulePath string) Type {

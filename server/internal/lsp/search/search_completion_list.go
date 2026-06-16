@@ -139,6 +139,27 @@ func previousAccessPath(word sourcecode.Word) option.Option[sourcecode.Word] {
 	return option.Some(word.PrevAccessPath())
 }
 
+// parentCompletionSearchParams builds the receiver lookup used for member
+// completion. Indexed access is represented by a synthetic `[]` segment, so it
+// cannot be recovered by rewinding the physical cursor position into the source
+// text; instead the caller-provided access path is trimmed to make `[]` the
+// searched symbol.
+func parentCompletionSearchParams(doc *document.Document, docParsedModules symbols_table.UnitModules, word sourcecode.Word, receiver sourcecode.Word) sp.SearchParams {
+	if receiver.Text() == "[]" {
+		accessPath := word.AccessPath()
+		if len(accessPath) == 0 {
+			return sp.BuildSearchByResolvedWord(doc, docParsedModules, receiver, word.TextRange().End)
+		}
+
+		parentWord := sourcecode.NewWordBuilder(receiver.Text(), receiver.TextRange()).
+			WithAccessPath(accessPath[:len(accessPath)-1]).
+			Build()
+		return sp.BuildSearchByResolvedWord(doc, docParsedModules, parentWord, word.TextRange().End)
+	}
+
+	return sp.BuildSearchBySymbolUnderCursor(doc, docParsedModules, receiver.TextRange().End.RewindCharacter())
+}
+
 // importCompletionContext captures a completion request located in the module
 // target portion of an import declaration. Import targets are not ordinary
 // in-scope symbols: they must discover modules before those modules are
@@ -1062,6 +1083,10 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	default:
+		if indexableHasBuiltinLen(parentType) {
+			member := syntheticLenMember(parentType.GetModuleString(), doc.URI)
+			items = append(items, completionItemForIndexable(&member))
+		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	}
 
@@ -1300,12 +1325,6 @@ func (s *Search) BuildCompletionList(
 			}
 		}
 
-		if prevIndexableOption.IsNone() && bareDotCompletion && receiverBeforeSymbol.IsSome() && ctx.CompletionTrigger == "." {
-			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
-				prevIndexableOption = lexicalReceiver
-			}
-		}
-
 		if prevIndexableOption.IsNone() && bareDotCompletion {
 			// A bare dot often leaves the current expression syntactically broken,
 			// which can make parser-backed lookup lose the local receiver and then
@@ -1316,10 +1335,11 @@ func (s *Search) BuildCompletionList(
 			if placeholderDoc != nil && speculativeState != nil && receiverBeforePlaceholder.IsSome() {
 				placeholderMethodLookup := newMethodCompletionLookupContext(s, speculativeState, doc.URI, ctx.Position)
 
-				searchParams = sp.BuildSearchBySymbolUnderCursor(
+				searchParams = parentCompletionSearchParams(
 					placeholderDoc,
 					*speculativeState.GetUnitModulesByDoc(doc.URI),
-					receiverBeforePlaceholder.Get().TextRange().End.RewindCharacter(),
+					placeholderSymbol,
+					receiverBeforePlaceholder.Get(),
 				)
 				membersReadable, fromDistinct, initialItems, prevIndexableOption = s.findParentTypeWithCompletions(
 					false,
@@ -1337,10 +1357,11 @@ func (s *Search) BuildCompletionList(
 		}
 
 		if prevIndexableOption.IsNone() && receiverBeforeSymbol.IsSome() {
-			searchParams = sp.BuildSearchBySymbolUnderCursor(
+			searchParams = parentCompletionSearchParams(
 				doc,
 				*state.GetUnitModulesByDoc(doc.URI),
-				receiverBeforeSymbol.Get().TextRange().End.RewindCharacter(),
+				symbolInPosition,
+				receiverBeforeSymbol.Get(),
 			)
 
 			//	searchParams.scopeMode = AnyPosition
@@ -1362,7 +1383,7 @@ func (s *Search) BuildCompletionList(
 
 		items = append(items, initialItems...)
 
-		if prevIndexableOption.IsNone() && !bareDotCompletion && receiverBeforeSymbol.IsSome() {
+		if prevIndexableOption.IsNone() && receiverBeforeSymbol.IsSome() && (!bareDotCompletion || ctx.CompletionTrigger == ".") {
 			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
 				if receiverIsSelf {
@@ -1969,7 +1990,12 @@ func patchIncompleteStatementAtCursor(source string, cursorOffset int) (string, 
 		return "", false
 	}
 
-	return source[:lineEnd] + suffix + source[lineEnd:], true
+	patchedLine := line
+	if isRecoverableBareCompletionPrefix(line[:cursorOffset-lineStart], line[cursorOffset-lineStart:]) {
+		patchedLine = parserSafeBareCompletionLine(line, cursorOffset-lineStart)
+	}
+
+	return source[:lineStart] + patchedLine + suffix + source[lineEnd:], true
 }
 
 // incompleteStatementLineIsRecoverable reports whether the cursor line is a
@@ -1985,7 +2011,9 @@ func incompleteStatementLineIsRecoverable(line string, cursorColumn int) bool {
 
 	beforeCursor := line[:cursorColumn]
 	afterCursor := line[cursorColumn:]
-	return strings.Contains(beforeCursor, "(") || strings.Contains(afterCursor, ")")
+	return strings.Contains(beforeCursor, "(") ||
+		strings.Contains(afterCursor, ")") ||
+		isRecoverableBareCompletionPrefix(beforeCursor, afterCursor)
 }
 
 // statementRecoverySuffix closes any unbalanced parentheses on line and then
@@ -2040,6 +2068,75 @@ func statementLineParenDepth(line string) int {
 	}
 
 	return depth
+}
+
+// isRecoverableBareCompletionPrefix reports whether a cursor line is just a
+// partially typed C3 identifier-like token.
+//
+// Macro bodies can fail to surface their declaration when the current statement
+// is a bare incomplete token such as `s`, `$T`, or `ent`. Terminating only this
+// narrow shape with a semicolon gives speculative scope lookup a parseable
+// statement without changing more complex broken expressions.
+func isRecoverableBareCompletionPrefix(beforeCursor string, afterCursor string) bool {
+	if strings.TrimSpace(afterCursor) != "" {
+		return false
+	}
+
+	prefix := strings.TrimSpace(beforeCursor)
+	if prefix == "" {
+		return false
+	}
+
+	for i := 0; i < len(prefix); i++ {
+		ch := prefix[i]
+		if isIdentifierByte(ch) || ch == '$' || ch == '#' || ch == '@' {
+			continue
+		}
+		return false
+	}
+
+	return true
+}
+
+// parserSafeBareCompletionLine rewrites only the current incomplete token into
+// a parser-safe identifier of the same width.
+//
+// Compile-time macro tokens such as `$T` are valid prefixes for completion but
+// not valid standalone statements. The speculative parser only needs the macro
+// body to remain parseable so local arguments stay in scope, so this preserves
+// byte positions while replacing marker bytes like `$`, `#`, or `@` with `_`.
+func parserSafeBareCompletionLine(line string, cursorColumn int) string {
+	if cursorColumn < 0 || cursorColumn > len(line) {
+		return line
+	}
+
+	prefixStart := 0
+	for prefixStart < len(line) && (line[prefixStart] == ' ' || line[prefixStart] == '\t') {
+		prefixStart++
+	}
+	prefixEnd := cursorColumn
+	for prefixEnd > prefixStart && (line[prefixEnd-1] == ' ' || line[prefixEnd-1] == '\t') {
+		prefixEnd--
+	}
+	if prefixEnd <= prefixStart {
+		return line
+	}
+
+	patched := []byte(line)
+	for i := prefixStart; i < prefixEnd; i++ {
+		ch := patched[i]
+		if isIdentifierByte(ch) && (i > prefixStart || !isDigitByte(ch)) {
+			continue
+		}
+		patched[i] = '_'
+	}
+
+	return string(patched)
+}
+
+// isDigitByte reports whether ch is an ASCII decimal digit.
+func isDigitByte(ch byte) bool {
+	return ch >= '0' && ch <= '9'
 }
 
 // patchBrokenSeparators finds every bare "." and bare "::" in source and

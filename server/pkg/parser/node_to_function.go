@@ -164,8 +164,14 @@ func (p *Parser) nodeToArgument(argNode *sitter.Node, methodIdentifier string, c
 
 		switch n.Type() {
 		case "type":
-			argType = p.typeNodeToType(n, currentModule, sourceCode)
-			foundType = true
+			typeText := n.Content(sourceCode)
+			if strings.HasPrefix(typeText, "$") {
+				identifier = typeText
+				idRange = idx.NewRangeFromTreeSitterPositions(n.StartPoint(), n.EndPoint())
+			} else {
+				argType = p.typeNodeToType(n, currentModule, sourceCode)
+				foundType = true
+			}
 		case "...":
 			varArg = true
 			if foundType {

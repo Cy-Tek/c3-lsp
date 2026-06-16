@@ -206,6 +206,24 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 			continue
 		}
 
+		if state.GetNextSymbol().Text() == "[]" {
+			indexedElement := s.indexedAccessElementValue(
+				elm,
+				state.GetNextSymbol(),
+				docId.Get(),
+				projState,
+				symbolsHierarchy,
+			)
+			if indexedElement.IsNone() {
+				return NewSearchResultEmpty(trackedModules)
+			}
+
+			elm = indexedElement.Get()
+			symbolsHierarchy = append(symbolsHierarchy, elm)
+			state.Advance()
+			continue
+		}
+
 		// Here we can look inside elm
 		switch elm.(type) {
 		case *symbols.Enumerator:
@@ -511,6 +529,139 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 	searchResult.Set(elm)
 
 	return searchResult
+}
+
+// indexedAccessElementValue creates the synthetic value produced by indexing
+// into parent.
+//
+// The rest of parent lookup expects every hop in an access path to be an
+// Indexable, but `items[i]` has no declaration of its own. Representing the hop
+// as a source-ranged variable named `[]` lets generic substitution and alias
+// resolution continue through the same shared resolver path used for ordinary
+// variables and fields.
+func (s *Search) indexedAccessElementValue(
+	parent symbols.Indexable,
+	indexWord sourcecode.Word,
+	docId string,
+	projState *project_state.ProjectState,
+	symbolsHierarchy []symbols.Indexable,
+) option.Option[symbols.Indexable] {
+	elementType := s.indexedAccessElementType(parent, projState, symbolsHierarchy)
+	if elementType.IsNone() || elementType.Get().GetName() == "" {
+		return option.None[symbols.Indexable]()
+	}
+
+	elementValue := symbols.NewVariable(
+		"[]",
+		elementType.Get(),
+		parent.GetModuleString(),
+		docId,
+		indexWord.TextRange(),
+		indexWord.TextRange(),
+	)
+
+	return option.Some[symbols.Indexable](&elementValue)
+}
+
+// indexedAccessElementType resolves the element type produced by indexing into
+// parent.
+//
+// Operator overloads are authoritative because C3 containers may expose
+// `@operator([])` with a return type that differs from their first generic
+// argument. When no operator is indexed, the resolver falls back to the current
+// semantic hierarchy so generic containers (`List{T}`) and native collection
+// values (`T[]`) still expose their element type.
+func (s *Search) indexedAccessElementType(
+	parent symbols.Indexable,
+	projState *project_state.ProjectState,
+	symbolsHierarchy []symbols.Indexable,
+) option.Option[symbols.Type] {
+	if operatorType := s.indexOperatorReturnType(parent, projState, symbolsHierarchy); operatorType.IsSome() {
+		return operatorType
+	}
+
+	for i := len(symbolsHierarchy) - 1; i >= 0; i-- {
+		switch symbol := symbolsHierarchy[i].(type) {
+		case *symbols.StructMember:
+			if elementType := collectionElementTypeFromType(*symbol.GetType()); elementType.IsSome() {
+				return elementType
+			}
+		case *symbols.Variable:
+			if elementType := collectionElementTypeFromType(*symbol.GetType()); elementType.IsSome() {
+				return elementType
+			}
+		case *symbols.Def:
+			if symbol.ResolvesToType() {
+				if elementType := collectionElementTypeFromType(*symbol.ResolvedType()); elementType.IsSome() {
+					return elementType
+				}
+			}
+		case *symbols.Distinct:
+			if elementType := collectionElementTypeFromType(*symbol.GetBaseType()); elementType.IsSome() {
+				return elementType
+			}
+		}
+	}
+
+	return option.None[symbols.Type]()
+}
+
+// indexOperatorReturnType finds the return type of parent's `@operator([])`
+// receiver method, applying generic substitution in the same context that led
+// to parent.
+//
+// This keeps `List{Signature}[i]` typed as `Signature` even though the indexed
+// stdlib declaration returns its module generic parameter `Type`.
+func (s *Search) indexOperatorReturnType(
+	parent symbols.Indexable,
+	projState *project_state.ProjectState,
+	symbolsHierarchy []symbols.Indexable,
+) option.Option[symbols.Type] {
+	for _, receiver := range methodReceiverQueryNames(parent) {
+		for _, fn := range projState.SearchReceiverMethods(receiver, "") {
+			if !methodReceiverMatchesType(fn, parent) || !hasAttribute(fn, "@operator([])") {
+				continue
+			}
+
+			resolutionContext := appendResolutionContext(symbolsHierarchy, fn)
+			return option.Some(s.resolveType(*fn.GetReturnType(), resolutionContext, projState))
+		}
+	}
+
+	return option.None[symbols.Type]()
+}
+
+// collectionElementTypeFromType returns the conventional indexed element type
+// for generic containers and native C3 collection syntax.
+//
+// It is intentionally a fallback behind `@operator([])` so custom operator
+// return types can override the container convention.
+func collectionElementTypeFromType(sourceType symbols.Type) option.Option[symbols.Type] {
+	if !sourceType.HasGenericArguments() && !sourceType.IsCollection() {
+		return option.None[symbols.Type]()
+	}
+
+	return option.Some(sourceType.CollectionElementType())
+}
+
+// hasAttribute reports whether symbol carries the exact parser attribute text.
+//
+// Receiver functions expose operator overloads through their attributes rather
+// than through a distinct symbol kind, so indexed access resolution uses this to
+// identify `@operator([])` without coupling to Function directly.
+func hasAttribute(symbol symbols.Indexable, attribute string) bool {
+	attributed, ok := symbol.(interface{ GetAttributes() []string })
+	if !ok {
+		return false
+	}
+
+	for _, candidate := range attributed.GetAttributes() {
+		if candidate == attribute {
+			return true
+		}
+	}
+
+	return false
 }
 
 func isInspectable(elm symbols.Indexable) bool {

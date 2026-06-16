@@ -119,7 +119,7 @@ fn void inspect(Registry* registry)
 	require.True(t, fieldHover.IsSome())
 	fieldContents, ok := fieldHover.Get().Contents.(protocol.MarkupContent)
 	require.True(t, ok)
-	assert.Equal(t, "InterfaceList component_pools\n\n### Documentation\n\nList of component pools.", fieldContents.Value)
+	assert.Equal(t, "InterfaceList{IPool} component_pools\n\n### Documentation\n\nList of component pools.", fieldContents.Value)
 
 	_, globalPosition := parseBodyWithCursor(strings.Replace(source, "registry_count;", "registry_|||count;", 1))
 	globalHover := search.FindHoverInformation("app.c3", &protocol.HoverParams{
@@ -133,6 +133,90 @@ fn void inspect(Registry* registry)
 	globalContents, ok := globalHover.Get().Contents.(protocol.MarkupContent)
 	require.True(t, ok)
 	assert.Equal(t, "int registry_count\n\n### Documentation\n\nTracks the registry shared by systems.", globalContents.Value)
+}
+
+func TestProjectState_FindHoverInformation_shows_generic_struct_member_type(t *testing.T) {
+	state := NewTestState()
+	_, position := registerIndexedSignatureFixture(&state, `module ge2d::ecs;
+import std::collections::list;
+import std::collections::bitset;
+import std::core::mem;
+
+const int MAX_COMPONENTS = 64;
+alias Signature = bitset::BitSet{MAX_COMPONENTS};
+
+struct Entity
+{
+	int id;
+}
+
+struct Registry
+{
+	<*
+	 Keeps track of which components exist on which entities.
+	 [list index = entity id]
+	*>
+	List{Signature} entity_component_|||signatures;
+}
+
+macro void Registry.add_component(&self, Entity entity)
+{
+	self.entity_component_signatures[entity.id].set(COMPONENT_ID);
+}`)
+
+	search := NewSearchWithoutLog()
+	hover := search.FindHoverInformation("registry.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "registry.c3"},
+			Position:     position.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, hover.IsSome())
+	contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "List{Signature} entity_component_signatures")
+	assert.Contains(t, contents.Value, "Keeps track of which components exist on which entities.")
+}
+
+func TestProjectState_FindHoverInformation_indexed_generic_field_method_uses_element_method(t *testing.T) {
+	state := NewTestState()
+	_, position := registerIndexedSignatureFixture(&state, `module ge2d::ecs;
+import std::collections::list;
+import std::collections::bitset;
+import std::core::mem;
+
+const int MAX_COMPONENTS = 64;
+alias Signature = bitset::BitSet{MAX_COMPONENTS};
+
+struct Entity
+{
+	int id;
+}
+
+struct Registry
+{
+	List{Signature} entity_component_signatures;
+}
+
+macro void Registry.add_component(&self, Entity entity)
+{
+	self.entity_component_signatures[entity.id].se|||t(COMPONENT_ID);
+}`)
+
+	search := NewSearchWithoutLog()
+	hover := search.FindHoverInformation("registry.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "registry.c3"},
+			Position:     position.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, hover.IsSome())
+	contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "fn void BitSet.set")
+	assert.NotContains(t, contents.Value, "std::core::mem")
 }
 
 func TestProjectState_FindHoverInformation_module_references(t *testing.T) {
