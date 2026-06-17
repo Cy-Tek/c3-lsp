@@ -21,9 +21,8 @@ upstream C3 structure captures and adds Zed-style delimiter regions for braces,
 brackets, and parentheses so Enter after lines such as `) @inline {` indents
 inside the new block.
 
-For local development, the grammar now points at
-`file:///Users/cy-tek/projects/c3/c3-lsp/assets/tree-sitter-c3` revision
-`fbeef9422740e3a8b1ce8bc6874e997e05ed8677`. That local grammar commit adds a
+The grammar now points at `https://github.com/c3lang/tree-sitter-c3` revision
+`fbeef9422740e3a8b1ce8bc6874e997e05ed8677`. That grammar commit adds a
 recovery alternative for incomplete field access, so a buffer ending a line with
 `self.entity_component_signatures.` produces only a local missing-semicolon
 recovery instead of turning the rest of the document into an `ERROR` node. That
@@ -57,7 +56,8 @@ Without that setting, the extension falls back to `c3lsp` on the worktree PATH.
 
 ## Verification
 
-From `assets/tree-sitter-c3`:
+From a checkout of `https://github.com/c3lang/tree-sitter-c3` at
+`fbeef9422740e3a8b1ce8bc6874e997e05ed8677`:
 
 ```sh
 env XDG_CACHE_HOME=/tmp/tree-sitter-cache tree-sitter parse /Users/cy-tek/projects/c3/game_engine_2d/src/logger.c3
