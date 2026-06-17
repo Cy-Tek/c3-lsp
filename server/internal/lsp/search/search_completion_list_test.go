@@ -5427,12 +5427,13 @@ func TestBuildCompletionList_stdlib_builtinReceiverMethodsFromDeclarationSurface
 	require.NoError(t, err)
 	require.NoError(t, os.RemoveAll(cacheFile))
 	t.Cleanup(func() { _ = os.Remove(cacheFile) })
+	libRoot := writeBuiltinReceiverStdlibFixture(t)
 
 	assertBuiltinMethodCompletions := func(t *testing.T) {
 		t.Helper()
 
 		state := NewTestState()
-		state.state.SetLanguageVersion(version, "/Users/cy-tek/libs/c3/lib")
+		state.state.SetLanguageVersion(version, libRoot)
 		search := NewSearchWithoutLog()
 
 		source, position := parseBodyWithCursor(`module app;
@@ -5485,6 +5486,37 @@ fn void test(String message, DString d)
 
 	t.Run("source build", assertBuiltinMethodCompletions)
 	t.Run("cache load", assertBuiltinMethodCompletions)
+}
+
+// writeBuiltinReceiverStdlibFixture writes the minimal stdlib tree needed to
+// prove receiver-bound built-in string methods are available from both source
+// indexing and stdlib cache loading.
+func writeBuiltinReceiverStdlibFixture(t *testing.T) string {
+	t.Helper()
+
+	libRoot := t.TempDir()
+	stringDir := filepath.Join(libRoot, "std", "core", "string")
+	require.NoError(t, os.MkdirAll(stringDir, 0755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(stringDir, "string.c3"),
+		[]byte(`module std::core::string;
+
+struct String {}
+struct DString {}
+
+fn bool String.starts_with(&self, String prefix) { return true; }
+fn String[] String.split(&self, String delimiter) { return {}; }
+fn int String.to_int(&self) { return 0; }
+fn String String.escape(&self) { return self; }
+
+fn DString DString.concat(&self, DString other) { return self; }
+fn void DString.append(&self, String suffix) {}
+fn void DString.reserve(&self, sz capacity) {}
+`),
+		0644,
+	))
+
+	return libRoot
 }
 
 func TestBuildCompletionList_cross_module_functions_with_module_path(t *testing.T) {
