@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/pherrymason/c3-lsp/internal/lsp/project_state"
 	"github.com/pherrymason/c3-lsp/internal/lsp/search"
+	"github.com/pherrymason/c3-lsp/pkg/cast"
 	"github.com/pherrymason/c3-lsp/pkg/document"
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/pherrymason/c3-lsp/pkg/parser"
@@ -65,6 +67,163 @@ fn void setup()
 		}
 	}
 	assert.Equal(t, 1, matches, "completions: %#v", completions)
+}
+
+func TestTextDocumentCompletion_modulePathCompletionReturnsCompleteList(t *testing.T) {
+	server := newUsageTestServer(t)
+	tempDir := t.TempDir()
+	sdlPath := filepath.Join(tempDir, "sdl.c3")
+	appPath := filepath.Join(tempDir, "app.c3")
+	registerUsageTestDoc(t, server, sdlPath, `module sdl;
+
+fn void init() {}
+fn char* get_error() {}
+`)
+	source, position := parseUsageBodyWithCursor(`module app;
+import sdl;
+
+fn void main()
+{
+	sdl::|||
+}`)
+	registerUsageTestDoc(t, server, appPath, source)
+
+	completions, err := server.TextDocumentCompletion(nil, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + appPath},
+			Position:     position.ToLSPPosition(),
+		},
+		Context: &protocol.CompletionContext{
+			TriggerKind:      protocol.CompletionTriggerKindTriggerCharacter,
+			TriggerCharacter: cast.ToPtr(":"),
+		},
+	})
+
+	require.NoError(t, err)
+	completionList, ok := completions.(protocol.CompletionList)
+	require.True(t, ok, "completion response should be a CompletionList, got %T", completions)
+	assert.False(t, completionList.IsIncomplete)
+	labels := make(map[string]bool)
+	for _, item := range completionList.Items {
+		labels[item.Label] = true
+	}
+	assert.True(t, labels["init"], "completions: %#v", completions)
+	assert.True(t, labels["get_error"], "completions: %#v", completions)
+}
+
+func TestTextDocumentCompletion_zedCapsEmptyModulePathCompletion(t *testing.T) {
+	server := newUsageTestServer(t)
+	server.clientName = "Zed"
+	tempDir := t.TempDir()
+	sdlPath := filepath.Join(tempDir, "sdl.c3")
+	appPath := filepath.Join(tempDir, "app.c3")
+	registerUsageTestDoc(t, server, sdlPath, largeModuleSource("sdl", "symbol_", zedModulePathCompletionLimit+25))
+	source, position := parseUsageBodyWithCursor(`module app;
+import sdl;
+
+fn void main()
+{
+	sdl::|||
+}`)
+	registerUsageTestDoc(t, server, appPath, source)
+
+	completions, err := server.TextDocumentCompletion(nil, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + appPath},
+			Position:     position.ToLSPPosition(),
+		},
+		Context: &protocol.CompletionContext{
+			TriggerKind:      protocol.CompletionTriggerKindTriggerCharacter,
+			TriggerCharacter: cast.ToPtr(":"),
+		},
+	})
+
+	require.NoError(t, err)
+	completionList, ok := completions.(protocol.CompletionList)
+	require.True(t, ok, "completion response should be a CompletionList, got %T", completions)
+	assert.True(t, completionList.IsIncomplete)
+	assert.Len(t, completionList.Items, zedModulePathCompletionLimit)
+}
+
+func TestTextDocumentCompletion_zedKeepsTypedModulePathPrefixComplete(t *testing.T) {
+	server := newUsageTestServer(t)
+	server.clientName = "Zed"
+	tempDir := t.TempDir()
+	sdlPath := filepath.Join(tempDir, "sdl.c3")
+	appPath := filepath.Join(tempDir, "app.c3")
+	registerUsageTestDoc(t, server, sdlPath, largeModuleSource("sdl", "get_", zedModulePathCompletionLimit+25))
+	source, position := parseUsageBodyWithCursor(`module app;
+import sdl;
+
+fn void main()
+{
+	sdl::get_|||
+}`)
+	registerUsageTestDoc(t, server, appPath, source)
+
+	completions, err := server.TextDocumentCompletion(nil, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + appPath},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	completionList, ok := completions.(protocol.CompletionList)
+	require.True(t, ok, "completion response should be a CompletionList, got %T", completions)
+	assert.False(t, completionList.IsIncomplete)
+	assert.Len(t, completionList.Items, zedModulePathCompletionLimit+25)
+}
+
+func TestTextDocumentCompletion_nonZedKeepsFullModulePathCompletion(t *testing.T) {
+	server := newUsageTestServer(t)
+	tempDir := t.TempDir()
+	sdlPath := filepath.Join(tempDir, "sdl.c3")
+	appPath := filepath.Join(tempDir, "app.c3")
+	registerUsageTestDoc(t, server, sdlPath, largeModuleSource("sdl", "symbol_", zedModulePathCompletionLimit+25))
+	source, position := parseUsageBodyWithCursor(`module app;
+import sdl;
+
+fn void main()
+{
+	sdl::|||
+}`)
+	registerUsageTestDoc(t, server, appPath, source)
+
+	completions, err := server.TextDocumentCompletion(nil, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + appPath},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+
+	require.NoError(t, err)
+	completionList, ok := completions.(protocol.CompletionList)
+	require.True(t, ok, "completion response should be a CompletionList, got %T", completions)
+	assert.False(t, completionList.IsIncomplete)
+	assert.Len(t, completionList.Items, zedModulePathCompletionLimit+25)
+}
+
+func TestInitializeStoresClientNameForCompletionPolicy(t *testing.T) {
+	server := newUsageTestServer(t)
+
+	_, err := server.Initialize(
+		"c3lsp",
+		"test",
+		protocol.ServerCapabilities{},
+		nil,
+		&protocol.InitializeParams{
+			ClientInfo: &struct {
+				Name    string  `json:"name"`
+				Version *string `json:"version,omitempty"`
+			}{
+				Name: "Zed",
+			},
+		},
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, "Zed", server.clientName)
 }
 
 func TestTextDocumentSignatureHelpOmitsImplicitMethodReceiver(t *testing.T) {
@@ -500,6 +659,20 @@ func parseUsageBodyWithCursor(source string) (string, symbols.Position) {
 	position := document.NewDocument("cursor.c3", sourceWithoutCursor).SourceCode.OffsetToPosition(cursorIndex)
 
 	return sourceWithoutCursor, position
+}
+
+func largeModuleSource(moduleName string, functionPrefix string, count int) string {
+	var source strings.Builder
+	source.WriteString("module ")
+	source.WriteString(moduleName)
+	source.WriteString(";\n\n")
+	for i := 0; i < count; i++ {
+		source.WriteString("fn void ")
+		source.WriteString(functionPrefix)
+		source.WriteString(fmt.Sprintf("%03d", i))
+		source.WriteString("() {}\n")
+	}
+	return source.String()
 }
 
 func findUsageRange(source string, text string, nth int) symbols.Range {

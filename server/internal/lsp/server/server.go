@@ -31,6 +31,11 @@ type Server struct {
 	search search.SearchInterface
 
 	diagnosticDebounced func(func())
+
+	// clientName stores the LSP initialize client name so completion responses
+	// can account for client-specific protocol behavior without changing the
+	// shared search engine or editor configuration.
+	clientName string
 }
 
 // ServerOpts holds the options to create a new Server.

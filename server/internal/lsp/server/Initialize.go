@@ -14,6 +14,9 @@ import (
 // Support "Hover"
 func (s *Server) Initialize(serverName string, serverVersion string, capabilities protocol.ServerCapabilities, context *glsp.Context, params *protocol.InitializeParams) (any, error) {
 	//capabilities := handler.CreateServerCapabilities()
+	if params.ClientInfo != nil {
+		s.clientName = params.ClientInfo.Name
+	}
 
 	change := protocol.TextDocumentSyncKindIncremental
 	capabilities.TextDocumentSync = protocol.TextDocumentSyncOptions{
