@@ -135,6 +135,153 @@ macro void set(void* dst, char val, sz len) {}
 	return source, position
 }
 
+// registerMacroReturnChainFixture registers a single C3 document containing the
+// macro-return-chain cursor under test.
+//
+// The fixture intentionally does not add stdlib documents: the target behavior
+// is local receiver-method lookup through untyped macros, so every declaration
+// needed by completion, hover, and definition is expected to live in the marked
+// source.
+func registerMacroReturnChainFixture(state *TestState, markedSource string) (string, symbols.Position) {
+	source, position := parseBodyWithCursor(markedSource)
+	state.registerDoc("registry.c3", source)
+
+	return source, position
+}
+
+// macroReturnChainFixtureSource builds the local ECS-style macro chain used to
+// prove untyped macro return inference across completion, hover, and definition.
+//
+// useLine must contain exactly one `|||` cursor marker. It is inserted inside
+// `Registry.get_component`, where `self.get_pool($component_type)` should infer
+// the `Pool{$Type}*` returned by the nested `PoolDescriptor.get_pool($Type)`
+// macro call.
+func macroReturnChainFixtureSource(useLine string) string {
+	return `module ge2d::ecs;
+
+struct ComponentType {
+	typeid linked_type;
+	int ordinal;
+}
+
+struct Entity {
+	int id;
+}
+
+struct PoolDescriptor {
+	void* inner_pool;
+}
+
+struct Registry {
+	PoolDescriptor[64] component_pools;
+}
+
+macro PoolDescriptor.get_pool(&self, $Type) {
+	return (Pool{$Type}*)self.inner_pool;
+}
+
+macro Registry.get_pool(&self, ComponentType $component_type) {
+	var $Type = $Typefrom($component_type.linked_type);
+	const int COMPONENT_ID = $component_type.ordinal;
+	PoolDescriptor* descriptor = &self.component_pools[COMPONENT_ID];
+
+	return descriptor.get_pool($Type);
+}
+
+macro Registry.get_component(&self, ComponentType $component_type, Entity entity) {
+	` + useLine + `
+}
+
+struct Pool<Type> {
+	List{Type} data;
+}
+
+fn Type Pool.get(&self, int index) @operator([]) {
+	return self.data[index];
+}
+
+fn Type* Pool.get_ref(&self, int index) @operator(&[]) {
+	return &self.data[index];
+}
+
+fn void Pool.set(&self, int index, Type object) @operator([]=) {
+	self.data[index] = object;
+}
+`
+}
+
+// registerDuplicateEnumCallFixture registers an ECS-shaped workspace where the
+// current module and an imported module both expose enum members with the same
+// names. Signature-aware call argument lookup should prefer the imported
+// ComponentType enum when a Registry method requires that parameter type.
+func registerDuplicateEnumCallFixture(state *TestState, markedRegistrySource string) (string, symbols.Position) {
+	registrySource, position := parseBodyWithCursor(markedRegistrySource)
+	state.registerDoc("component.c3", `module ge2d::components;
+
+enum ComponentType : int
+{
+	TRANSFORM,
+	VELOCITY,
+}
+`)
+	state.registerDoc("ecs.c3", `module ge2d::ecs;
+
+enum Component : int
+{
+	TRANSFORM,
+	VELOCITY,
+}
+`)
+	state.registerDoc("registry.c3", registrySource)
+
+	return registrySource, position
+}
+
+// duplicateEnumRegistrySource wraps a marked call site in the minimum
+// Registry-like declarations needed to exercise member macro argument typing.
+func duplicateEnumRegistrySource(markedUseLine string) string {
+	return `module ge2d::ecs;
+
+import ge2d::components;
+
+struct Entity
+{
+	int id;
+}
+
+struct TransformComponent
+{
+	int x;
+}
+
+struct VelocityComponent
+{
+	int dx;
+}
+
+struct Registry
+{
+	int count;
+}
+
+macro Registry.add_component(&self, ComponentType $component_type, Entity entity, ...)
+{
+}
+
+macro Registry.get_component(&self, ComponentType $component_type, Entity entity)
+{
+	return null;
+}
+
+fn void test_registry()
+{
+	Registry r;
+	Entity e;
+` + markedUseLine + `
+}
+`
+}
+
 func createParser() p.Parser {
 	logger := &commonlog.MockLogger{}
 	return p.NewParser(logger)

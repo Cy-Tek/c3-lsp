@@ -298,6 +298,12 @@ func inferInitializerTypeFromReturn(
 		}
 	}
 
+	if hasFunctionRange {
+		if typeContext, ok := inferInitializerTypeFromFunctionLikeHeader(doc, cursorPosition, functionRange); ok {
+			return typeContext, true
+		}
+	}
+
 	return initializerTypeContext{}, false
 }
 
@@ -321,6 +327,59 @@ func initializerStartsReturnExpression(source string, openBraceOffset int) bool 
 
 	statementStart := statementStartBefore(source, returnStart)
 	return strings.TrimSpace(source[statementStart:returnStart]) == ""
+}
+
+// inferInitializerTypeFromFunctionLikeHeader recovers the declared return type
+// from a textual function or macro header when transient body syntax prevented
+// the parser from indexing the containing callable.
+func inferInitializerTypeFromFunctionLikeHeader(doc *document.Document, cursorPosition symbols.Position, functionRange symbols.Range) (initializerTypeContext, bool) {
+	source := doc.SourceCode.Text
+	startOffset := functionRange.Start.IndexIn(source)
+	endOffset := functionRange.End.IndexIn(source)
+	if startOffset < 0 || endOffset < startOffset || startOffset >= len(source) {
+		return initializerTypeContext{}, false
+	}
+	if endOffset > len(source) {
+		endOffset = len(source)
+	}
+
+	braceRelative := strings.IndexByte(source[startOffset:endOffset], '{')
+	if braceRelative < 0 {
+		return initializerTypeContext{}, false
+	}
+
+	header := strings.TrimSpace(source[startOffset : startOffset+braceRelative])
+	switch {
+	case strings.HasPrefix(header, "fn "):
+		header = strings.TrimSpace(strings.TrimPrefix(header, "fn "))
+	case strings.HasPrefix(header, "macro "):
+		header = strings.TrimSpace(strings.TrimPrefix(header, "macro "))
+	default:
+		return initializerTypeContext{}, false
+	}
+
+	parenIndex := strings.IndexByte(header, '(')
+	if parenIndex < 0 {
+		return initializerTypeContext{}, false
+	}
+
+	beforeParams := strings.TrimSpace(header[:parenIndex])
+	nameStart, ok := trailingIdentifierStart(beforeParams, len(beforeParams)-1)
+	if !ok {
+		return initializerTypeContext{}, false
+	}
+
+	typeExpr := strings.TrimSpace(beforeParams[:nameStart])
+	typeName, ok := firstTypeName(typeExpr)
+	if !ok || typeName == "" {
+		return initializerTypeContext{}, false
+	}
+
+	return initializerTypeContext{
+		typeName:   typeName,
+		typeModule: option.None[string](),
+		position:   cursorPosition,
+	}, true
 }
 
 // inferInitializerTypeFromCallArgument finds the enclosing function call and

@@ -672,6 +672,79 @@ func completionItemForIndexable(s symbols.Indexable) protocol.CompletionItem {
 	}
 }
 
+// completionItemForExpectedEnumMember builds an enum argument completion item
+// with explicit filter and replacement metadata.
+//
+// The label can be either the bare enumerator name or a qualified
+// `Enum.MEMBER` spelling. FilterText remains the bare member name so clients can
+// keep qualified labels visible after a user types a natural member prefix such
+// as `TR`, while TextEdit controls the exact inserted form.
+func completionItemForExpectedEnumMember(enumerator *symbols.Enumerator, label string, editRange protocol.Range) protocol.CompletionItem {
+	item := completionItemForIndexable(enumerator)
+	item.Label = label
+	item.FilterText = cast.ToPtr(enumerator.GetName())
+	item.TextEdit = protocol.TextEdit{
+		NewText: label,
+		Range:   editRange,
+	}
+	return item
+}
+
+// buildExpectedEnumArgumentCompletionItems returns only the members of the enum
+// required by the function or macro parameter containing the completion cursor.
+// Returning a handled result prevents broad scope fallback from mixing same-name
+// members from unrelated visible enums.
+func buildExpectedEnumArgumentCompletionItems(
+	enum *symbols.Enum,
+	symbolInPosition sourcecode.Word,
+) []protocol.CompletionItem {
+	prefix := symbolInPosition.Text()
+	editRange := symbolInPosition.TextRange().ToLSP()
+	items := []protocol.CompletionItem{}
+
+	for _, enumerator := range enum.GetEnumerators() {
+		bareLabel := enumerator.GetName()
+		qualifiedLabel := enum.GetName() + "." + bareLabel
+		if prefix != "" && !strings.HasPrefix(bareLabel, prefix) && !strings.HasPrefix(qualifiedLabel, prefix) {
+			continue
+		}
+
+		items = append(items, completionItemForExpectedEnumMember(enumerator, bareLabel, editRange))
+		items = append(items, completionItemForExpectedEnumMember(enumerator, qualifiedLabel, editRange))
+	}
+
+	return items
+}
+
+// completionItemForScopedSymbol builds an ordinary in-scope completion item.
+// When a prefix is already typed, the explicit edit/filter metadata keeps
+// clients with different word-boundary rules, including Helix, aligned with the
+// server's prefix calculation.
+func completionItemForScopedSymbol(s symbols.Indexable, symbolInPosition sourcecode.Word, filterMembers bool) protocol.CompletionItem {
+	item := completionItemForIndexable(s)
+	if scopedSymbolNeedsExplicitReplacement(s, symbolInPosition, filterMembers) {
+		item.FilterText = cast.ToPtr(s.GetName())
+		item.TextEdit = protocol.TextEdit{
+			NewText: s.GetName(),
+			Range:   symbolInPosition.TextRange().ToLSP(),
+		}
+	}
+
+	return item
+}
+
+// scopedSymbolNeedsExplicitReplacement reports whether a plain in-scope symbol
+// needs the same explicit replacement metadata already used by methods and
+// module completions. Underscore-bearing variables are the practical Helix
+// pain point: without an edit range, the client may filter/replace using a word
+// boundary that disagrees with the server's C3 identifier scan.
+func scopedSymbolNeedsExplicitReplacement(s symbols.Indexable, symbolInPosition sourcecode.Word, filterMembers bool) bool {
+	return filterMembers &&
+		symbolInPosition.Text() != "" &&
+		s.GetKind() == protocol.CompletionItemKindVariable &&
+		strings.Contains(s.GetName(), "_")
+}
+
 // methodCompletionReplacementRange returns the access-member range overwritten
 // when inserting a method name. Methods are stored as `Type.method`, but member
 // completion should insert only `method` after the receiver separator. For a
@@ -1245,6 +1318,16 @@ func (s *Search) BuildCompletionList(
 		return initializerItems
 	}
 
+	if !symbolInPosition.HasAccessPath() {
+		if enum, ok := s.findExpectedEnumArgumentAtCursor(doc, ctx.Position, state); ok {
+			items = buildExpectedEnumArgumentCompletionItems(enum, symbolInPosition)
+			slices.SortFunc(items, func(a, b protocol.CompletionItem) int {
+				return cmp.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
+			})
+			return items
+		}
+	}
+
 	if ctx.CompletionTrigger == "." && symbolInPosition.IsSeparator() && symbolInPosition.Text() == "." {
 		if lexicalItems := s.buildLexicalBareDotCompletionItems(doc, ctx.Position, state, symbolInPosition); len(lexicalItems) > 0 {
 			return lexicalItems
@@ -1378,6 +1461,35 @@ func (s *Search) BuildCompletionList(
 		} else {
 			if methodLookup == nil {
 				methodLookup = newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
+			}
+		}
+
+		if prevIndexableOption.IsNone() && !bareDotCompletion && receiverBeforeSymbol.IsSome() {
+			if recoveredDoc, recoveredState := s.retryWithCompletedStatement(doc, ctx.Position, state); recoveredDoc != nil && recoveredState != nil {
+				recoveredSymbol := completionSymbolInPosition(recoveredDoc, ctx.Position, recoveredState.GetUnitModulesByDoc(doc.URI))
+				recoveredSymbol = recoverDotTriggerAccessPath(recoveredSymbol, ctx.CompletionTrigger)
+				if recoveredReceiver := previousAccessPath(recoveredSymbol); recoveredReceiver.IsSome() {
+					recoveredMethodLookup := newMethodCompletionLookupContext(s, recoveredState, doc.URI, ctx.Position)
+					searchParams = parentCompletionSearchParams(
+						recoveredDoc,
+						*recoveredState.GetUnitModulesByDoc(doc.URI),
+						recoveredSymbol,
+						recoveredReceiver.Get(),
+					)
+					membersReadable, fromDistinct, initialItems, prevIndexableOption = s.findParentTypeWithCompletions(
+						filterMembers,
+						recoveredSymbol,
+						searchParams,
+						recoveredState,
+						ctx.Position,
+						recoveredMethodLookup,
+						FindDebugger{depth: 0, enabled: true},
+					)
+					if prevIndexableOption.IsSome() {
+						symbolInPosition = recoveredSymbol
+						methodLookup = recoveredMethodLookup
+					}
+				}
 			}
 		}
 
@@ -1640,12 +1752,7 @@ func (s *Search) BuildCompletionList(
 				})
 			} else {
 				completionSymbol := s.refineFoundSymbol(storedIdentifier, completionDoc, completionState, ctx.Position, FindDebugger{depth: 0})
-				items = append(items, protocol.CompletionItem{
-					Label:         completionSymbol.GetName(),
-					Kind:          cast.ToPtr(completionSymbol.GetKind()),
-					Documentation: GetCompletableDocComment(completionSymbol),
-					Detail:        GetCompletionDetail(completionSymbol),
-				})
+				items = append(items, completionItemForScopedSymbol(completionSymbol, symbolInPosition, filterMembers))
 			}
 		}
 	}
@@ -1821,12 +1928,8 @@ func textualFunctionBodyStartBeforeCursor(source string, cursorOffset int) (int,
 	}
 
 	beforeCursor := source[:cursorOffset]
-	fnStart := strings.LastIndex(beforeCursor, "\nfn ")
-	if fnStart >= 0 {
-		fnStart++
-	} else if strings.HasPrefix(beforeCursor, "fn ") {
-		fnStart = 0
-	} else {
+	fnStart, ok := lastFunctionLikeKeywordStart(beforeCursor)
+	if !ok {
 		return 0, 0, false
 	}
 
@@ -1840,6 +1943,27 @@ func textualFunctionBodyStartBeforeCursor(source string, cursorOffset int) (int,
 	}
 
 	return fnStart, braceStart, true
+}
+
+// lastFunctionLikeKeywordStart finds the nearest top-level callable keyword
+// start in source text before a completion cursor. It intentionally treats
+// macros like functions because both are indexed into ChildrenFunctions and
+// both need the same incomplete-body recovery behavior while editing.
+func lastFunctionLikeKeywordStart(sourceBeforeCursor string) (int, bool) {
+	best := -1
+	for _, keyword := range []string{"fn", "macro"} {
+		if idx := strings.LastIndex(sourceBeforeCursor, "\n"+keyword+" "); idx >= 0 && idx+1 > best {
+			best = idx + 1
+		}
+		if strings.HasPrefix(sourceBeforeCursor, keyword+" ") && best < 0 {
+			best = 0
+		}
+	}
+
+	if best < 0 {
+		return 0, false
+	}
+	return best, true
 }
 
 // containingFunctionRange returns the smallest parsed function range enclosing
@@ -1887,12 +2011,8 @@ func textualContainingFunctionRange(doc *document.Document, cursorPos symbols.Po
 	}
 
 	beforeCursor := source[:cursorOffset]
-	fnStart := strings.LastIndex(beforeCursor, "\nfn ")
-	if fnStart >= 0 {
-		fnStart++
-	} else if strings.HasPrefix(beforeCursor, "fn ") {
-		fnStart = 0
-	} else {
+	fnStart, ok := lastFunctionLikeKeywordStart(beforeCursor)
+	if !ok {
 		return symbols.Range{}, false
 	}
 
@@ -2013,7 +2133,8 @@ func incompleteStatementLineIsRecoverable(line string, cursorColumn int) bool {
 	afterCursor := line[cursorColumn:]
 	return strings.Contains(beforeCursor, "(") ||
 		strings.Contains(afterCursor, ")") ||
-		isRecoverableBareCompletionPrefix(beforeCursor, afterCursor)
+		isRecoverableBareCompletionPrefix(beforeCursor, afterCursor) ||
+		isRecoverableMemberCompletionPrefix(beforeCursor, afterCursor)
 }
 
 // statementRecoverySuffix closes any unbalanced parentheses on line and then
@@ -2090,6 +2211,37 @@ func isRecoverableBareCompletionPrefix(beforeCursor string, afterCursor string) 
 	for i := 0; i < len(prefix); i++ {
 		ch := prefix[i]
 		if isIdentifierByte(ch) || ch == '$' || ch == '#' || ch == '@' {
+			continue
+		}
+		return false
+	}
+
+	return true
+}
+
+// isRecoverableMemberCompletionPrefix reports whether the current line is a
+// simple unfinished member access such as `pool.i` or `any_pool.t`.
+//
+// These lines are valid completion prefixes while the user is typing, but they
+// can keep the surrounding macro body from being indexed until a statement
+// terminator exists. The speculative completion parser can safely terminate
+// this narrow shape with a semicolon.
+func isRecoverableMemberCompletionPrefix(beforeCursor string, afterCursor string) bool {
+	if strings.TrimSpace(afterCursor) != "" {
+		return false
+	}
+
+	prefix := strings.TrimSpace(beforeCursor)
+	if prefix == "" || !strings.Contains(prefix, ".") {
+		return false
+	}
+	if strings.HasPrefix(prefix, ".") || strings.HasSuffix(prefix, ".") {
+		return false
+	}
+
+	for i := 0; i < len(prefix); i++ {
+		ch := prefix[i]
+		if isIdentifierByte(ch) || ch == '.' || ch == '$' || ch == '#' || ch == '@' {
 			continue
 		}
 		return false

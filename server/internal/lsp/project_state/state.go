@@ -68,8 +68,18 @@ func (s *ProjectState) SetProjectRootURI(rootURI string) {
 	s.documents.RootURI = rootURI
 }
 
+// GetDocument returns docId from this state, falling back to the immutable base
+// state when this is a speculative completion overlay.
+//
+// Speculative states re-index only the edited document but still expose symbols
+// from the base project. Body-sensitive lookup, such as macro return inference,
+// needs the same cross-document visibility so symbols found through the base
+// index can still read their original source documents.
 func (s *ProjectState) GetDocument(docId string) *document.Document {
 	doc, _ := s.documents.Get(docId)
+	if doc == nil && s.speculativeBase != nil {
+		return s.speculativeBase.GetDocument(docId)
+	}
 	return doc
 }
 

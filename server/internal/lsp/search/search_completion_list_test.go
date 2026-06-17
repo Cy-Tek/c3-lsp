@@ -4118,6 +4118,19 @@ func assertCompletionKind(t *testing.T, completionList []protocol.CompletionItem
 	t.Fatalf("completion %q was not found in %v", label, completionList)
 }
 
+func requireCompletionItem(t *testing.T, completionList []protocol.CompletionItem, label string) protocol.CompletionItem {
+	t.Helper()
+
+	for _, item := range completionList {
+		if item.Label == label {
+			return item
+		}
+	}
+
+	t.Fatalf("completion %q was not found in %v", label, completionList)
+	return protocol.CompletionItem{}
+}
+
 func TestBuildCompletionList_should_resolve_(t *testing.T) {
 	state := NewTestState()
 	state.registerDoc(
@@ -4767,6 +4780,279 @@ macro void Registry.add_component(&self, Entity entity)
 	assert.Contains(t, labels, "BitSet.get", "expected indexed Signature to expose BitSet.get, got: %v", completionList)
 	assert.NotContains(t, labels, "set", "expected member completion without std::core::mem fallback, got: %v", completionList)
 	assert.NotContains(t, labels, "Registry", "expected member completion without unrelated scope fallback, got: %v", completionList)
+}
+
+func TestBuildCompletionList_createPoolDescriptorMacroLocalAndMemberRecovery(t *testing.T) {
+	complete := func(bodyLine string, trigger string) ([]protocol.CompletionItem, string, symbols.Position) {
+		source, position := parseBodyWithCursor(`module ge2d::ecs;
+
+struct Allocator {}
+struct ComponentType {
+	typeid backing_type;
+	int ordinal;
+}
+struct PoolDescriptor {
+	int id;
+	any inner_pool;
+	Allocator allocator;
+}
+
+macro PoolDescriptor create_pool_descriptor(ComponentType component, Allocator allocator) {
+	var $Type = $Typefrom(component.backing_type);
+	Pool{$Type}* pool = alloc::new(allocator, Pool{$Type});
+	any any_pool = builtin::any_make(pool, component.backing_type);
+	` + bodyLine + `
+}
+
+struct Pool<Type> {
+	List{Type} data;
+}
+
+fn void Pool.init(&self, Allocator allocator, sz size = 100) {}
+fn void Pool.free(&self) {}
+`)
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc("pool.c3", source)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "pool.c3",
+				CompletionTrigger: trigger,
+			},
+			&state.state,
+		)), source, position
+	}
+
+	t.Run("local pool prefix survives incomplete macro body", func(t *testing.T) {
+		completionList, _, _ := complete("p|||", "")
+
+		assertCompletionLabels(t, completionList, "pool")
+		assertCompletionKind(t, completionList, "pool", protocol.CompletionItemKindVariable)
+	})
+
+	t.Run("bare pool dot shows fields and methods", func(t *testing.T) {
+		completionList, _, _ := complete("pool.|||", ".")
+
+		assertCompletionLabels(t, completionList, "data", "Pool.init", "Pool.free")
+		assertCompletionLabelMissing(t, completionList, "Pool")
+	})
+
+	t.Run("typed pool dot prefix keeps receiver completions", func(t *testing.T) {
+		completionList, _, _ := complete("pool.i|||", "")
+
+		assertCompletionLabels(t, completionList, "Pool.init")
+		assertCompletionLabelMissing(t, completionList, "Pool")
+		assertCompletionLabelMissing(t, completionList, "pool")
+	})
+
+	t.Run("typed pool field prefix keeps field completions", func(t *testing.T) {
+		completionList, _, _ := complete("pool.d|||", "")
+
+		assertCompletionLabels(t, completionList, "data")
+		assertCompletionLabelMissing(t, completionList, "Pool")
+		assertCompletionLabelMissing(t, completionList, "pool")
+	})
+
+	t.Run("any_pool prefixes include explicit replacement metadata", func(t *testing.T) {
+		for _, prefix := range []string{"a", "an", "any", "any_", "any_p"} {
+			t.Run(prefix, func(t *testing.T) {
+				completionList, source, position := complete(prefix+"|||", "")
+				item := requireCompletionItem(t, completionList, "any_pool")
+
+				require.NotNil(t, item.FilterText)
+				assert.Equal(t, "any_pool", *item.FilterText)
+				textEdit, ok := item.TextEdit.(protocol.TextEdit)
+				require.True(t, ok, "expected a text edit for %q in %v", prefix, item)
+				assert.Equal(t, "any_pool", textEdit.NewText)
+
+				doc := document.NewDocument("pool.c3", source)
+				prefixStart := position.IndexIn(source) - len(prefix)
+				expectedRange := symbols.Range{
+					Start: doc.SourceCode.OffsetToPosition(prefixStart),
+					End:   position,
+				}
+				assert.Equal(t, expectedRange.ToLSP(), textEdit.Range)
+			})
+		}
+	})
+
+	t.Run("any built-in member completion exposes ptr and type", func(t *testing.T) {
+		completionList, _, _ := complete("any_pool.|||", ".")
+
+		assertCompletionLabels(t, completionList, "ptr", "type")
+	})
+
+	t.Run("any built-in member prefix filters members", func(t *testing.T) {
+		completionList, _, _ := complete("any_pool.t|||", "")
+
+		assertCompletionLabels(t, completionList, "type")
+		assertCompletionLabelMissing(t, completionList, "ptr")
+	})
+}
+
+func TestBuildCompletionList_createPoolDescriptorTypedMemberPrefixesBeforeFollowingStatements(t *testing.T) {
+	complete := func(body string) []protocol.CompletionItem {
+		source, position := parseBodyWithCursor(`module ge2d::ecs;
+
+struct Allocator {}
+struct ComponentType {
+	typeid backing_type;
+	int ordinal;
+}
+struct PoolDescriptor {
+	int id;
+	any inner_pool;
+	Allocator allocator;
+}
+
+macro PoolDescriptor create_pool_descriptor(ComponentType component, Allocator allocator) {
+	var $Type = $Typefrom(component.backing_type);
+	Pool{$Type}* pool = alloc::new(allocator, Pool{$Type});
+	` + body + `
+}
+
+struct Pool<Type> {
+	List{Type} data;
+}
+
+fn void Pool.init(&self, Allocator allocator, sz size = 100) {}
+fn void Pool.free(&self) {}
+`)
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc("pool.c3", source)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "pool.c3",
+			},
+			&state.state,
+		))
+	}
+
+	t.Run("pool method prefix before existing method call", func(t *testing.T) {
+		completionList := complete(`pool.i|||
+	pool.init(allocator);
+
+	any any_pool = builtin::any_make(pool, component.backing_type);
+	return { .id = component.ordinal, .inner_pool = any_pool, .allocator = allocator };`)
+
+		assertCompletionLabels(t, completionList, "Pool.init")
+		assertCompletionLabelMissing(t, completionList, "pool")
+	})
+
+	t.Run("any member prefix before return statement", func(t *testing.T) {
+		completionList := complete(`pool.init(allocator);
+
+	any any_pool = builtin::any_make(pool, component.backing_type);
+	any_pool.t|||
+	return { .id = component.ordinal, .inner_pool = any_pool, .allocator = allocator };`)
+
+		assertCompletionLabels(t, completionList, "type")
+		assertCompletionLabelMissing(t, completionList, "ptr")
+		assertCompletionLabelMissing(t, completionList, "any_pool")
+	})
+}
+
+func TestBuildCompletionList_macroReturnChainSuggestsPoolMembersAndMethods(t *testing.T) {
+	complete := func(useLine string, trigger string) []protocol.CompletionItem {
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		_, position := registerMacroReturnChainFixture(&state, macroReturnChainFixtureSource(useLine))
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position:          position,
+				DocURI:            "registry.c3",
+				CompletionTrigger: trigger,
+			},
+			&state.state,
+		))
+	}
+
+	t.Run("bare dot after untyped macro chain exposes pool surface", func(t *testing.T) {
+		completionList := complete("return self.get_pool($component_type).|||;", ".")
+
+		assertCompletionLabels(t, completionList, "data", "Pool.get_ref", "Pool.get", "Pool.set")
+		assertCompletionLabelMissing(t, completionList, "Registry")
+	})
+
+	t.Run("typed prefix after untyped macro chain filters pool methods", func(t *testing.T) {
+		completionList := complete("return self.get_pool($component_type).get|||;", "")
+
+		assertCompletionLabels(t, completionList, "Pool.get_ref", "Pool.get")
+		assertCompletionLabelMissing(t, completionList, "Pool.set")
+		assertCompletionLabelMissing(t, completionList, "Registry")
+	})
+}
+
+func TestBuildCompletionList_macroReturnChainBareDotAcrossFiles(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module ge2d::ecs;
+
+struct ComponentType {
+	typeid linked_type;
+	int ordinal;
+}
+
+struct Entity {
+	int id;
+}
+
+struct PoolDescriptor {
+	void* inner_pool;
+}
+
+struct Registry {
+	PoolDescriptor[64] component_pools;
+}
+
+macro Registry.get_pool(&self, ComponentType $component_type) {
+	var $Type = $Typefrom($component_type.linked_type);
+	const int COMPONENT_ID = $component_type.ordinal;
+	PoolDescriptor* descriptor = &self.component_pools[COMPONENT_ID];
+
+	return descriptor.get_pool($Type);
+}
+
+macro Registry.get_component(&self, ComponentType $component_type, Entity entity) {
+	return self.get_pool($component_type).|||;
+}
+`)
+	state.registerDoc("registry.c3", source)
+	state.registerDoc("pool.c3", `module ge2d::ecs;
+
+macro PoolDescriptor.get_pool(&self, $Type) {
+	return (Pool{$Type}*)self.inner_pool;
+}
+
+struct Pool<Type> {
+	List{Type} data;
+}
+
+fn Type Pool.get(&self, int index) @operator([]) {
+	return self.data[index];
+}
+
+fn Type* Pool.get_ref(&self, int index) @operator(&[]) {
+	return &self.data[index];
+}
+`)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "registry.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "data", "Pool.get", "Pool.get_ref")
 }
 
 func TestBuildCompletionList_optional_try_alias_completion_uses_unwrapped_type(t *testing.T) {
@@ -6744,6 +7030,29 @@ fn Day1 create()
 	assertCompletionLabelMissing(t, completionList, "String")
 }
 
+func TestBuildCompletionList_initializer_struct_macroReturn_suggestsMembers(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
+
+struct Allocator {}
+
+struct PoolDescriptor
+{
+	int id;
+	any inner_pool;
+	Allocator allocator;
+}
+
+macro PoolDescriptor create_pool_descriptor()
+{
+	return { .||| };
+}`))
+
+	assertCompletionLabels(t, completionList, "allocator", "id", "inner_pool")
+	assertCompletionKind(t, completionList, "allocator", protocol.CompletionItemKindField)
+	assertCompletionLabelMissing(t, completionList, "PoolDescriptor")
+	assertCompletionLabelMissing(t, completionList, "Allocator")
+}
+
 func TestBuildCompletionList_initializer_struct_prefix_replaces_only_identifier(t *testing.T) {
 	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;
 
@@ -7164,6 +7473,42 @@ fn void main() {
 	if assert.Len(t, afterMethods, 1) {
 		assert.Equal(t, beforeMethods[0].GetFQN(), afterMethods[0].GetFQN())
 	}
+}
+
+func TestBuildCompletionList_enumMembersUseExpectedCallArgumentType(t *testing.T) {
+	state := NewTestState()
+	_, position := registerDuplicateEnumCallFixture(&state, duplicateEnumRegistrySource(
+		"	r.get_component(TR|||, e);",
+	))
+	search := NewSearchWithoutLog()
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "registry.c3"},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "TRANSFORM", "ComponentType.TRANSFORM")
+	assertCompletionKind(t, completionList, "TRANSFORM", protocol.CompletionItemKindEnumMember)
+	assertCompletionKind(t, completionList, "ComponentType.TRANSFORM", protocol.CompletionItemKindEnumMember)
+	assertCompletionLabelMissing(t, completionList, "Component.TRANSFORM")
+}
+
+func TestBuildCompletionList_enumMembersUseExpectedMacroArgumentType(t *testing.T) {
+	state := NewTestState()
+	_, position := registerDuplicateEnumCallFixture(&state, duplicateEnumRegistrySource(
+		"	r.add_component(VE|||, e);",
+	))
+	search := NewSearchWithoutLog()
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "registry.c3"},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "VELOCITY", "ComponentType.VELOCITY")
+	assertCompletionKind(t, completionList, "VELOCITY", protocol.CompletionItemKindEnumMember)
+	assertCompletionKind(t, completionList, "ComponentType.VELOCITY", protocol.CompletionItemKindEnumMember)
+	assertCompletionLabelMissing(t, completionList, "Component.VELOCITY")
 }
 
 func TestPatchBrokenSeparatorsInRangeOnlyPatchesContainingRange(t *testing.T) {

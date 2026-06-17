@@ -151,6 +151,210 @@ fn void ColorBuffer.clear_color(&self, uint color) {
 	assert.Equal(t, idx.NewRange(6, 11, 6, 16), variable.GetIdRange())
 }
 
+func TestFindSymbolDeclarationInWorkspace_macroReturnChainMethod(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := registerMacroReturnChainFixture(&state, macroReturnChainFixtureSource(
+		"return self.get_pool($component_type).get_|||ref(entity.id);",
+	))
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("registry.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "get_ref should resolve through the inferred Pool return type")
+	function, ok := symbolOption.Get().(*idx.Function)
+	require.True(t, ok, "expected Pool.get_ref function, got %T", symbolOption.Get())
+	assert.Equal(t, "Pool.get_ref", function.GetName())
+	assert.Equal(t, findNthRange(source, "get_ref", 2), function.GetIdRange())
+}
+
+func TestFindSymbolDeclarationInWorkspace_macroReturnInferenceBoundaries(t *testing.T) {
+	tests := []struct {
+		name       string
+		source     string
+		wantMethod bool
+	}{
+		{
+			name: "untyped macro returning cast infers cast type",
+			source: `module app;
+
+struct Box {}
+fn int Box.read(&self) { return 1; }
+
+macro make_box() {
+	return (Box*)source;
+}
+
+fn void run() {
+	make_box().r|||ead();
+}`,
+			wantMethod: true,
+		},
+		{
+			name: "untyped macro follows nested direct macro call",
+			source: `module app;
+
+struct Box {}
+fn int Box.read(&self) { return 1; }
+
+macro make_inner_box() {
+	return (Box*)source;
+}
+
+macro make_box() {
+	return make_inner_box();
+}
+
+fn void run() {
+	make_box().r|||ead();
+}`,
+			wantMethod: true,
+		},
+		{
+			name: "explicit macro return type wins over inferred body",
+			source: `module app;
+
+struct Box {}
+fn int Box.read(&self) { return 1; }
+
+macro int make_box() {
+	return (Box*)source;
+}
+
+fn void run() {
+	make_box().r|||ead();
+}`,
+			wantMethod: false,
+		},
+		{
+			name: "multiple returns do not infer",
+			source: `module app;
+
+struct Box {}
+struct Other {}
+fn int Box.read(&self) { return 1; }
+
+macro make_box() {
+	if (ready) return (Box*)source;
+	return (Other*)source;
+}
+
+fn void run() {
+	make_box().r|||ead();
+}`,
+			wantMethod: false,
+		},
+		{
+			name: "missing return does not infer",
+			source: `module app;
+
+struct Box {}
+fn int Box.read(&self) { return 1; }
+
+macro make_box() {
+	int value = 1;
+}
+
+fn void run() {
+	make_box().r|||ead();
+}`,
+			wantMethod: false,
+		},
+		{
+			name: "arbitrary expression return does not infer",
+			source: `module app;
+
+struct Box {}
+fn int Box.read(&self) { return 1; }
+
+macro make_box() {
+	return source;
+}
+
+fn void run() {
+	make_box().r|||ead();
+}`,
+			wantMethod: false,
+		},
+		{
+			name: "recursive macro return chain does not hang or infer",
+			source: `module app;
+
+struct Box {}
+fn int Box.read(&self) { return 1; }
+
+macro make_box() {
+	return make_box();
+}
+
+fn void run() {
+	make_box().r|||ead();
+}`,
+			wantMethod: false,
+		},
+	}
+
+	search := NewSearchWithoutLog()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := NewTestState()
+			source, position := parseBodyWithCursor(tt.source)
+			state.registerDoc("app.c3", source)
+
+			symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+			if !tt.wantMethod {
+				if symbolOption.IsSome() {
+					t.Fatalf("expected no inferred method, got %T %q", symbolOption.Get(), symbolOption.Get().GetName())
+				}
+				return
+			}
+
+			require.True(t, symbolOption.IsSome(), "expected inferred method")
+			function, ok := symbolOption.Get().(*idx.Function)
+			require.True(t, ok, "expected function, got %T", symbolOption.Get())
+			assert.Equal(t, "Box.read", function.GetName())
+		})
+	}
+}
+
+func TestFindSymbolDeclarationInWorkspace_enumMemberUsesExpectedCallArgumentType(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	_, position := registerDuplicateEnumCallFixture(&state, duplicateEnumRegistrySource(
+		"	r.get_component(TR|||ANSFORM, e);",
+	))
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("registry.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "enum member should resolve from call argument type")
+	enumerator, ok := symbolOption.Get().(*idx.Enumerator)
+	require.True(t, ok, "expected enumerator, got %T", symbolOption.Get())
+	assert.Equal(t, "TRANSFORM", enumerator.GetName())
+	assert.Equal(t, "ComponentType", enumerator.GetEnumName())
+	assert.Equal(t, "ge2d::components", enumerator.GetModuleString())
+}
+
+func TestFindSymbolDeclarationsInWorkspace_ambiguousBareEnumMemberReturnsVisibleMatches(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	_, position := registerDuplicateEnumCallFixture(&state, duplicateEnumRegistrySource(
+		"	TR|||ANSFORM;",
+	))
+
+	declarations := search.FindSymbolDeclarationsInWorkspace("registry.c3", position, &state.state)
+
+	require.Len(t, declarations, 2)
+	enumNames := []string{}
+	for _, declaration := range declarations {
+		enumerator, ok := declaration.(*idx.Enumerator)
+		require.True(t, ok, "expected enumerator, got %T", declaration)
+		enumNames = append(enumNames, enumerator.GetModuleString()+"::"+enumerator.GetEnumName())
+	}
+	assert.ElementsMatch(t, []string{
+		"ge2d::components::ComponentType",
+		"ge2d::ecs::Component",
+	}, enumNames)
+}
+
 func TestFindSymbolDeclarationInWorkspace_genericMethodChainResolvesReturnedMember(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()

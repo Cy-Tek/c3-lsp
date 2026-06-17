@@ -219,6 +219,48 @@ macro void Registry.add_component(&self, Entity entity)
 	assert.NotContains(t, contents.Value, "std::core::mem")
 }
 
+func TestProjectState_FindHoverInformation_macroReturnChainMethod(t *testing.T) {
+	state := NewTestState()
+	_, position := registerMacroReturnChainFixture(&state, macroReturnChainFixtureSource(
+		"return self.get_pool($component_type).get_|||ref(entity.id);",
+	))
+
+	search := NewSearchWithoutLog()
+	hover := search.FindHoverInformation("registry.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "registry.c3"},
+			Position:     position.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, hover.IsSome())
+	contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "fn Type* Pool.get_ref")
+	assert.NotContains(t, contents.Value, "macro Registry.get_pool")
+}
+
+func TestProjectState_FindHoverInformation_macroReturnChainCalleeStillShowsMacro(t *testing.T) {
+	state := NewTestState()
+	_, position := registerMacroReturnChainFixture(&state, macroReturnChainFixtureSource(
+		"return self.get_|||pool($component_type).get_ref(entity.id);",
+	))
+
+	search := NewSearchWithoutLog()
+	hover := search.FindHoverInformation("registry.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "registry.c3"},
+			Position:     position.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, hover.IsSome())
+	contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "macro Registry.get_pool")
+	assert.NotContains(t, contents.Value, "fn Type* Pool.get_ref")
+}
+
 func TestProjectState_FindHoverInformation_module_references(t *testing.T) {
 	tests := []struct {
 		name         string

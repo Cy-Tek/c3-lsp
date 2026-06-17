@@ -9,6 +9,7 @@ import (
 	l "github.com/pherrymason/c3-lsp/internal/lsp/project_state"
 	"github.com/pherrymason/c3-lsp/internal/lsp/search_params"
 	"github.com/pherrymason/c3-lsp/pkg/c3"
+	"github.com/pherrymason/c3-lsp/pkg/document"
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/pherrymason/c3-lsp/pkg/symbols"
 	"github.com/pherrymason/c3-lsp/pkg/symbols_table"
@@ -73,6 +74,11 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 	if moduleReference := moduleTokenReferenceAtPosition(searchParams, position, doc.SourceCode.Text, state); moduleReference.IsSome() {
 		return moduleReference
 	}
+	if !searchParams.HasAccessPath() {
+		if enumMember := self.findExpectedEnumArgumentMemberDeclaration(doc, position, searchParams.Symbol(), state); enumMember.IsSome() {
+			return enumMember
+		}
+	}
 
 	searchResult := self.findClosestSymbolDeclaration(searchParams, state, FindDebugger{enabled: self.debugEnabled, depth: 0})
 	if searchResult.result.IsSome() {
@@ -86,6 +92,117 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 	}
 
 	return searchResult.result
+}
+
+// FindSymbolDeclarationsInWorkspace returns one or more useful definition
+// targets for the symbol at position.
+//
+// Most C3 identifiers should still resolve to a single declaration through
+// FindSymbolDeclarationInWorkspace. The multi-target path is reserved for
+// genuinely ambiguous bare enum members, where several visible enum types expose
+// the same member name and no call-signature expected type can disambiguate the
+// reference.
+func (self Search) FindSymbolDeclarationsInWorkspace(
+	docId string,
+	position symbols.Position,
+	state *l.ProjectState,
+) []symbols.Indexable {
+	doc := state.GetDocument(docId)
+	if doc.SourceCode.PositionIsPastLastLine(position) {
+		return nil
+	}
+
+	if moduleDeclaration := moduleDeclarationAtPosition(docId, position, state); moduleDeclaration.IsSome() {
+		return []symbols.Indexable{moduleDeclaration.Get()}
+	}
+
+	if initializerMember := self.findInitializerMemberDeclaration(doc, position, state); initializerMember.IsSome() {
+		return []symbols.Indexable{initializerMember.Get()}
+	}
+
+	searchParams := search_params.BuildSearchBySymbolUnderCursor(
+		doc,
+		*state.GetUnitModulesByDoc(doc.URI),
+		position,
+	)
+	if moduleReference := modulePathReferenceAtPosition(searchParams, position, state); moduleReference.IsSome() {
+		return []symbols.Indexable{moduleReference.Get()}
+	}
+	if moduleReference := moduleTokenReferenceAtPosition(searchParams, position, doc.SourceCode.Text, state); moduleReference.IsSome() {
+		return []symbols.Indexable{moduleReference.Get()}
+	}
+	if !searchParams.HasAccessPath() {
+		if enumMember := self.findExpectedEnumArgumentMemberDeclaration(doc, position, searchParams.Symbol(), state); enumMember.IsSome() {
+			return []symbols.Indexable{enumMember.Get()}
+		}
+		enumMembers := self.findVisibleEnumMemberDeclarations(doc, position, searchParams.Symbol(), state)
+		if len(enumMembers) > 1 {
+			return enumMembers
+		}
+	}
+
+	if symbol := self.FindSymbolDeclarationInWorkspace(docId, position, state); symbol.IsSome() {
+		return []symbols.Indexable{symbol.Get()}
+	}
+
+	return nil
+}
+
+// findVisibleEnumMemberDeclarations returns every visible enum member matching
+// memberName in the cursor's scope. It is used only for LSP definition fan-out
+// when no stronger semantic context selected a single enum type.
+func (self Search) findVisibleEnumMemberDeclarations(
+	doc *document.Document,
+	position symbols.Position,
+	memberName string,
+	state *l.ProjectState,
+) []symbols.Indexable {
+	if memberName == "" {
+		return nil
+	}
+
+	scopeSymbols := self.findSymbolsInScope(FindSymbolsParams{
+		docId:              doc.URI,
+		scopedToModulePath: option.None[symbols.ModulePath](),
+		position:           option.Some(position),
+	}, state)
+	matches := []symbols.Indexable{}
+	seen := make(map[string]bool)
+	for _, candidate := range scopeSymbols {
+		enumerator, ok := candidate.(*symbols.Enumerator)
+		if !ok || enumerator.GetName() != memberName {
+			continue
+		}
+
+		idRange := enumerator.GetIdRange()
+		key := fmt.Sprintf(
+			"%s:%d:%d:%d:%d",
+			enumerator.GetFQN(),
+			idRange.Start.Line,
+			idRange.Start.Character,
+			idRange.End.Line,
+			idRange.End.Character,
+		)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		matches = append(matches, enumerator)
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].GetModuleString() == matches[j].GetModuleString() {
+			if enumI, okI := matches[i].(*symbols.Enumerator); okI {
+				if enumJ, okJ := matches[j].(*symbols.Enumerator); okJ && enumI.GetEnumName() != enumJ.GetEnumName() {
+					return enumI.GetEnumName() < enumJ.GetEnumName()
+				}
+			}
+			return matches[i].GetDocumentURI() < matches[j].GetDocumentURI()
+		}
+		return matches[i].GetModuleString() < matches[j].GetModuleString()
+	})
+
+	return matches
 }
 
 func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParams, state *project_state.ProjectState) option.Option[protocol.Hover] {

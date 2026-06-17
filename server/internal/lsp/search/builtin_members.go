@@ -13,6 +13,9 @@ import (
 // definition should not pretend there is a concrete source location, so the
 // generated members are marked as source-less.
 func syntheticInspectableTypeFor(valueType symbols.Type, docId string) option.Option[symbols.Indexable] {
+	if valueType.GetName() == "any" {
+		return syntheticAnyType(valueType.GetModule(), docId)
+	}
 	if !typeHasBuiltinLen(valueType) {
 		return option.None[symbols.Indexable]()
 	}
@@ -57,6 +60,44 @@ func syntheticLenMember(module string, docId string) symbols.StructMember {
 	member := symbols.NewStructMember(
 		"len",
 		symbols.NewBaseTypeBuilder("usz", module).Build(),
+		option.None[[2]uint](),
+		module,
+		docId,
+		symbols.NewRange(0, 0, 0, 0),
+	)
+	member.BaseIndexable.HasSourceCode_ = false
+
+	return member
+}
+
+// syntheticAnyType returns the compiler-provided member surface for C3's `any`
+// builtin type. The type has no source-backed declaration in project indexes,
+// but member completion and hover should still expose the fields the language
+// makes available.
+func syntheticAnyType(module string, docId string) option.Option[symbols.Indexable] {
+	ptr := syntheticBuiltinMember("ptr", symbols.NewBaseTypeBuilder("void*", module).Build(), module, docId)
+	typeMember := syntheticBuiltinMember("type", symbols.NewBaseTypeBuilder("typeid", module).Build(), module, docId)
+
+	strukt := symbols.NewStruct(
+		"any",
+		[]string{},
+		[]*symbols.StructMember{&ptr, &typeMember},
+		module,
+		docId,
+		symbols.NewRange(0, 0, 0, 0),
+		symbols.NewRange(0, 0, 0, 0),
+	)
+	strukt.BaseIndexable.HasSourceCode_ = false
+
+	return option.Some[symbols.Indexable](&strukt)
+}
+
+// syntheticBuiltinMember creates a source-less field for a compiler-provided
+// member surface.
+func syntheticBuiltinMember(name string, memberType symbols.Type, module string, docId string) symbols.StructMember {
+	member := symbols.NewStructMember(
+		name,
+		memberType,
 		option.None[[2]uint](),
 		module,
 		docId,

@@ -735,7 +735,13 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 		fun, _ := elm.(*symbols.Function)
 
 		returnType := fun.GetReturnType()
-		_type := l.resolveType(*returnType, symbolsHierarchy, projState)
+		_type := *returnType
+		if fun.FunctionType() == symbols.Macro && returnType.GetName() == "" {
+			if inferredType := l.inferUntypedMacroReturnType(fun, projState); inferredType.IsSome() {
+				_type = inferredType.Get()
+			}
+		}
+		_type = l.resolveType(_type, symbolsHierarchy, projState)
 
 		unresolvedType = option.Some(_type)
 		symbol = sourcecode.NewWord(_type.GetName(), fun.GetIdRange())

@@ -18,6 +18,14 @@ type SearchInterface interface {
 		state *project_state.ProjectState,
 	) option.Option[symbols.Indexable]
 
+	// FindSymbolDeclarationsInWorkspace searches for all useful declaration
+	// targets at a position when the language context is ambiguous.
+	FindSymbolDeclarationsInWorkspace(
+		docId string,
+		position symbols.Position,
+		state *project_state.ProjectState,
+	) []symbols.Indexable
+
 	// BuildCompletionList generates completion suggestions for the given cursor context
 	BuildCompletionList(
 		ctx context.CursorContext,

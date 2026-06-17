@@ -244,6 +244,16 @@ func (s *SearchV2) FindSymbolDeclarationInWorkspace(
 	return option.None[symbols.Indexable]()
 }
 
+// FindSymbolDeclarationsInWorkspace delegates multi-target definition lookup
+// to the stable v1 search implementation.
+func (s *SearchV2) FindSymbolDeclarationsInWorkspace(
+	docId string,
+	position symbols.Position,
+	state *project_state.ProjectState,
+) []symbols.Indexable {
+	return s.fallback.FindSymbolDeclarationsInWorkspace(docId, position, state)
+}
+
 // FindReferencesInWorkspace delegates reference search to the stable v1
 // implementation until SearchV2 owns a persistent usage index.
 func (s *SearchV2) FindReferencesInWorkspace(

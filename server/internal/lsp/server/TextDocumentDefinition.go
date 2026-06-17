@@ -12,20 +12,31 @@ func (h *Server) TextDocumentDefinition(context *glsp.Context, params *protocol.
 	unlockState := h.state.LockRead()
 	defer unlockState()
 
-	identifierOption := h.search.FindSymbolDeclarationInWorkspace(
+	declarations := h.search.FindSymbolDeclarationsInWorkspace(
 		utils.NormalizePath(params.TextDocument.URI),
 		symbols.NewPositionFromLSPPosition(params.Position),
 		h.state,
 	)
 
-	if identifierOption.IsNone() {
+	if len(declarations) == 0 {
 		return nil, nil
 	}
 
-	symbol := identifierOption.Get()
-	if !symbol.HasSourceCode() && h.options.C3.StdlibPath.IsNone() {
-		return nil, nil
+	locations := make([]protocol.Location, 0, len(declarations))
+	for _, symbol := range declarations {
+		if !symbol.HasSourceCode() && h.options.C3.StdlibPath.IsNone() {
+			continue
+		}
+
+		locations = append(locations, symbolLocation(symbol, h.options.C3.StdlibPath))
 	}
 
-	return symbolLocation(symbol, h.options.C3.StdlibPath), nil
+	if len(locations) == 0 {
+		return nil, nil
+	}
+	if len(locations) == 1 {
+		return locations[0], nil
+	}
+
+	return locations, nil
 }
