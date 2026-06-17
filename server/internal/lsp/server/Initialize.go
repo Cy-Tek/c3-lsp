@@ -80,6 +80,26 @@ func (h *Server) indexWorkspace() {
 	path := h.state.GetProjectRootURI()
 	canonicalPath := fs.GetCanonicalPath(path)
 
+	h.indexProjectRoot(canonicalPath)
+}
+
+// indexProjectRoot loads the source and dependency files for projectRoot into
+// the shared symbol index once.
+//
+// Workspace initialization indexes the configured root, while didOpen may later
+// discover a nearer nested C3 project for an opened file. Both paths use this
+// helper so project.json source filtering, dependency indexing, and duplicate
+// root suppression stay consistent.
+func (h *Server) indexProjectRoot(projectRoot string) {
+	canonicalPath := fs.GetCanonicalPath(projectRoot)
+	if h.indexedProjectRoots == nil {
+		h.indexedProjectRoots = make(map[string]bool)
+	}
+	if h.indexedProjectRoots[canonicalPath] {
+		return
+	}
+	h.indexedProjectRoots[canonicalPath] = true
+
 	// Index workspace source files using project.json source globs when present
 	// so stale or experimental files outside the C3 build graph do not pollute
 	// same-module completion scope.

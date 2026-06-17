@@ -69,6 +69,146 @@ fn void setup()
 	assert.Equal(t, 1, matches, "completions: %#v", completions)
 }
 
+func TestTextDocumentDidOpenIndexesNestedProjectForCompletionScope(t *testing.T) {
+	server := newUsageTestServer(t)
+	workspaceDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(workspaceDir, "src"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(workspaceDir, "project.json"), []byte(`{
+		"sources": ["src/**"]
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(workspaceDir, "src", "main.c3"), []byte(`module rtiow;
+
+struct TopLevelOnly {}
+`), 0644))
+
+	nestedProjectDir := filepath.Join(workspaceDir, "implementations", "c3", "static")
+	nestedSrcDir := filepath.Join(nestedProjectDir, "src")
+	require.NoError(t, os.MkdirAll(nestedSrcDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(nestedProjectDir, "project.json"), []byte(`{
+		"sources": ["src/**"]
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(nestedSrcDir, "fast_random.c3"), []byte(`module rtiow;
+
+struct FastRandom
+{
+	ulong[4] state;
+}
+
+fn void FastRandom.init(&self, ulong seed) {}
+fn ulong FastRandom.next_long(&self) { return 0; }
+fn double FastRandom.next_double(&self) { return 0.0; }
+`), 0644))
+
+	source, position := parseUsageBodyWithCursor(`module rtiow;
+
+fn void render_chunk_task()
+{
+	for (int j = 0; j < 1; j++)
+	{
+		F|||
+		FastRandom rng;
+		rng.init(0);
+	}
+}`)
+	cameraPath := filepath.Join(nestedSrcDir, "camera.c3")
+
+	server.state.SetProjectRootURI(workspaceDir)
+	server.indexWorkspace()
+	err := server.TextDocumentDidOpen(nil, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        "file://" + cameraPath,
+			LanguageID: "c3",
+			Version:    1,
+			Text:       source,
+		},
+	})
+	require.NoError(t, err)
+
+	completions, err := server.TextDocumentCompletion(nil, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + cameraPath},
+			Position:     position.ToLSPPosition(),
+		},
+	})
+	require.NoError(t, err)
+
+	completionList, ok := completions.(protocol.CompletionList)
+	require.True(t, ok, "completion response should be a CompletionList, got %T", completions)
+	assertCompletionLabelPresent(t, completionList.Items, "FastRandom")
+}
+
+func TestTextDocumentDidOpenIndexesNestedProjectForReceiverMethods(t *testing.T) {
+	server := newUsageTestServer(t)
+	workspaceDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(workspaceDir, "src"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(workspaceDir, "project.json"), []byte(`{
+		"sources": ["src/**"]
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(workspaceDir, "src", "main.c3"), []byte(`module rtiow;
+`), 0644))
+
+	nestedProjectDir := filepath.Join(workspaceDir, "implementations", "c3", "static")
+	nestedSrcDir := filepath.Join(nestedProjectDir, "src")
+	require.NoError(t, os.MkdirAll(nestedSrcDir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(nestedProjectDir, "project.json"), []byte(`{
+		"sources": ["src/**"]
+	}`), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(nestedSrcDir, "fast_random.c3"), []byte(`module rtiow;
+
+struct FastRandom
+{
+	ulong[4] state;
+}
+
+fn void FastRandom.init(&self, ulong seed) {}
+fn ulong FastRandom.next_long(&self) { return 0; }
+fn double FastRandom.next_double(&self) { return 0.0; }
+`), 0644))
+
+	source, position := parseUsageBodyWithCursor(`module rtiow;
+
+fn void render_chunk_task()
+{
+	for (int j = 0; j < 1; j++)
+	{
+		FastRandom rng;
+		rng.|||
+	}
+}`)
+	cameraPath := filepath.Join(nestedSrcDir, "camera.c3")
+
+	server.state.SetProjectRootURI(workspaceDir)
+	server.indexWorkspace()
+	err := server.TextDocumentDidOpen(nil, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        "file://" + cameraPath,
+			LanguageID: "c3",
+			Version:    1,
+			Text:       source,
+		},
+	})
+	require.NoError(t, err)
+
+	completions, err := server.TextDocumentCompletion(nil, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "file://" + cameraPath},
+			Position:     position.ToLSPPosition(),
+		},
+		Context: &protocol.CompletionContext{
+			TriggerKind:      protocol.CompletionTriggerKindTriggerCharacter,
+			TriggerCharacter: cast.ToPtr("."),
+		},
+	})
+	require.NoError(t, err)
+
+	completionList, ok := completions.(protocol.CompletionList)
+	require.True(t, ok, "completion response should be a CompletionList, got %T", completions)
+	assertCompletionLabelPresent(t, completionList.Items, "FastRandom.init")
+	assertCompletionLabelPresent(t, completionList.Items, "FastRandom.next_double")
+	assertCompletionLabelPresent(t, completionList.Items, "FastRandom.next_long")
+	assertCompletionLabelPresent(t, completionList.Items, "state")
+}
+
 func TestTextDocumentCompletion_modulePathCompletionReturnsCompleteList(t *testing.T) {
 	server := newUsageTestServer(t)
 	tempDir := t.TempDir()
@@ -673,6 +813,18 @@ func largeModuleSource(moduleName string, functionPrefix string, count int) stri
 		source.WriteString("() {}\n")
 	}
 	return source.String()
+}
+
+func assertCompletionLabelPresent(t *testing.T, items []protocol.CompletionItem, label string) {
+	t.Helper()
+
+	for _, item := range items {
+		if item.Label == label {
+			return
+		}
+	}
+
+	assert.Failf(t, "missing completion label", "expected %q in %#v", label, items)
 }
 
 func findUsageRange(source string, text string, nth int) symbols.Range {

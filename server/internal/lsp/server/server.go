@@ -36,6 +36,13 @@ type Server struct {
 	// can account for client-specific protocol behavior without changing the
 	// shared search engine or editor configuration.
 	clientName string
+
+	// indexedProjectRoots records canonical C3 project roots that have already
+	// been loaded into the workspace index. Editors can open a repository above
+	// the active C3 project, then open files from a nested project; tracking
+	// roots lets didOpen add that nested project once without repeatedly reading
+	// every sibling source file on each buffer open.
+	indexedProjectRoots map[string]bool
 }
 
 // ServerOpts holds the options to create a new Server.
@@ -106,6 +113,7 @@ func NewServer(opts ServerOpts, appName string, version string) *Server {
 		search: searchImpl,
 
 		diagnosticDebounced: debounce.New(opts.Diagnostics.Delay * time.Millisecond),
+		indexedProjectRoots: make(map[string]bool),
 	}
 
 	handler.Initialized = func(context *glsp.Context, params *protocol.InitializedParams) error {
