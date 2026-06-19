@@ -682,7 +682,7 @@ func completionItemForIndexable(s symbols.Indexable) protocol.CompletionItem {
 func completionItemForExpectedEnumMember(enumerator *symbols.Enumerator, label string, editRange protocol.Range) protocol.CompletionItem {
 	item := completionItemForIndexable(enumerator)
 	item.Label = label
-	item.FilterText = cast.ToPtr(enumerator.GetName())
+	item.FilterText = cast.ToPtr(label)
 	item.TextEdit = protocol.TextEdit{
 		NewText: label,
 		Range:   editRange,

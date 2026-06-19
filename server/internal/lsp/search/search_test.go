@@ -282,6 +282,45 @@ fn void test_registry()
 `
 }
 
+// registerSystemEnumCallFixture registers an ECS system-shaped workspace where
+// `System.require_component` expects the imported `ComponentType` enum. It
+// mirrors the game_engine_2d call site so completion tests exercise receiver
+// macro argument inference through the user's real access pattern.
+func registerSystemEnumCallFixture(state *TestState, markedUseLine string) (string, symbols.Position) {
+	systemSource, position := parseBodyWithCursor(`module ge2d::ecs;
+
+import ge2d::components;
+
+struct System
+{
+	int component_signature;
+}
+
+macro void System.require_component(&self, ComponentType $component_type)
+{
+}
+
+fn void test_system_bitset()
+{
+	System movement_system;
+	movement_system.tinit();
+
+` + markedUseLine + `
+}
+`)
+	state.registerDoc("component.c3", `module ge2d::components;
+
+enum ComponentType : int
+{
+	TRANSFORM,
+	VELOCITY,
+}
+`)
+	state.registerDoc("system.c3", systemSource)
+
+	return systemSource, position
+}
+
 func createParser() p.Parser {
 	logger := &commonlog.MockLogger{}
 	return p.NewParser(logger)

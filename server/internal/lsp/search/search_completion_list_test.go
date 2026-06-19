@@ -7543,6 +7543,62 @@ func TestBuildCompletionList_enumMembersUseExpectedMacroArgumentType(t *testing.
 	assertCompletionLabelMissing(t, completionList, "Component.VELOCITY")
 }
 
+func TestBuildCompletionList_enumMembersUseExpectedReceiverMacroArgumentType(t *testing.T) {
+	state := NewTestState()
+	_, position := registerSystemEnumCallFixture(&state,
+		"	movement_system.require_component(Com|||);",
+	)
+	search := NewSearchWithoutLog()
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "system.c3"},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "ComponentType.TRANSFORM", "ComponentType.VELOCITY")
+	assertCompletionKind(t, completionList, "ComponentType.TRANSFORM", protocol.CompletionItemKindEnumMember)
+	assertCompletionKind(t, completionList, "ComponentType.VELOCITY", protocol.CompletionItemKindEnumMember)
+	assertCompletionLabelMissing(t, completionList, "Component.TRANSFORM")
+
+	qualifiedItem := requireCompletionItem(t, completionList, "ComponentType.TRANSFORM")
+	require.NotNil(t, qualifiedItem.FilterText)
+	assert.Equal(t, "ComponentType.TRANSFORM", *qualifiedItem.FilterText)
+}
+
+func TestBuildCompletionList_enumMembersUseExpectedReceiverMacroArgumentTypeAfterUnfinishedCall(t *testing.T) {
+	state := NewTestState()
+	_, position := registerSystemEnumCallFixture(&state, `	movement_system.require_component(
+	movement_system.require_component(Com|||)`)
+	search := NewSearchWithoutLog()
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "system.c3"},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "ComponentType.TRANSFORM", "ComponentType.VELOCITY")
+	assertCompletionKind(t, completionList, "ComponentType.TRANSFORM", protocol.CompletionItemKindEnumMember)
+	assertCompletionKind(t, completionList, "ComponentType.VELOCITY", protocol.CompletionItemKindEnumMember)
+}
+
+func TestBuildCompletionList_enumMembersCompleteExpectedReceiverMacroQualifiedPrefix(t *testing.T) {
+	state := NewTestState()
+	_, position := registerSystemEnumCallFixture(&state,
+		"	movement_system.require_component(ComponentType.|||);",
+	)
+	search := NewSearchWithoutLog()
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "system.c3", CompletionTrigger: "."},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "TRANSFORM", "VELOCITY")
+	assertCompletionKind(t, completionList, "TRANSFORM", protocol.CompletionItemKindEnumMember)
+	assertCompletionKind(t, completionList, "VELOCITY", protocol.CompletionItemKindEnumMember)
+	assertCompletionLabelMissing(t, completionList, "ComponentType.TRANSFORM")
+}
+
 func TestPatchBrokenSeparatorsInRangeOnlyPatchesContainingRange(t *testing.T) {
 	source := "module app;\nfn void first() {\n	a.\n}\nfn void second() {\n	b.\n}\n"
 	secondRange := symbols.NewRange(4, 0, 6, 1)
