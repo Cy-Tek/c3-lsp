@@ -4611,6 +4611,51 @@ macro void Registry.add_component(&self, $Type, Entity entity)
 	}
 }
 
+func TestBuildCompletionList_compileTimeMacroArgumentPrefixUsesExplicitReplacement(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+
+struct Entity
+{
+	int id;
+}
+
+struct Registry
+{
+	int count;
+}
+
+macro void Registry.add_component(&self, $Type, Entity entity)
+{
+	$T|||
+}`)
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+	item := requireCompletionItem(t, completionList, "$Type")
+
+	require.NotNil(t, item.FilterText)
+	assert.Equal(t, "$Type", *item.FilterText)
+	textEdit, ok := item.TextEdit.(protocol.TextEdit)
+	require.True(t, ok, "compile-time variable completion should replace the full typed $ prefix")
+	assert.Equal(t, "$Type", textEdit.NewText)
+
+	doc := document.NewDocument("app.c3", source)
+	prefixStart := position.IndexIn(source) - len("$T")
+	expectedRange := symbols.Range{
+		Start: doc.SourceCode.OffsetToPosition(prefixStart),
+		End:   position,
+	}
+	assert.Equal(t, expectedRange.ToLSP(), textEdit.Range)
+}
+
 func TestBuildCompletionList_emptyPrefixInsideUnclosedMethodBodySuggestsParameters(t *testing.T) {
 	t.Run("at end of file", func(t *testing.T) {
 		completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module app;

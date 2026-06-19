@@ -737,12 +737,17 @@ func completionItemForScopedSymbol(s symbols.Indexable, symbolInPosition sourcec
 // needs the same explicit replacement metadata already used by methods and
 // module completions. Underscore-bearing variables are the practical Helix
 // pain point: without an edit range, the client may filter/replace using a word
-// boundary that disagrees with the server's C3 identifier scan.
+// boundary that disagrees with the server's C3 identifier scan. Compile-time
+// variables need the same treatment because clients can treat `$` as punctuation
+// and insert the selected label after the already-typed `$` instead of replacing
+// the whole server-side token.
 func scopedSymbolNeedsExplicitReplacement(s symbols.Indexable, symbolInPosition sourcecode.Word, filterMembers bool) bool {
 	return filterMembers &&
 		symbolInPosition.Text() != "" &&
 		s.GetKind() == protocol.CompletionItemKindVariable &&
-		strings.Contains(s.GetName(), "_")
+		(strings.Contains(s.GetName(), "_") ||
+			strings.HasPrefix(s.GetName(), "$") ||
+			strings.HasPrefix(symbolInPosition.Text(), "$"))
 }
 
 // methodCompletionReplacementRange returns the access-member range overwritten
