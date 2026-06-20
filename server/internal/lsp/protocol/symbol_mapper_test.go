@@ -119,6 +119,24 @@ func TestSymbolInformationFromIndexableUsesIdentifierLocationRange(t *testing.T)
 	assert.Equal(t, lsp.SymbolKindConstant, info.Kind)
 	assert.Equal(t, lsp.DocumentUri(symbol.GetDocumentURI()), info.Location.URI)
 	assert.Equal(t, symbol.GetIdRange().ToLSP(), info.Location.Range)
+	assert.Nil(t, info.ContainerName)
+}
+
+func TestSymbolInformationFromIndexableWithContainerAddsContainerName(t *testing.T) {
+	symbol := testIndexable(
+		"allocator",
+		lsp.CompletionItemKindField,
+		c3symbols.NewRange(6, 1, 6, 21),
+		c3symbols.NewRange(6, 11, 6, 20),
+	)
+
+	info := SymbolInformationFromIndexableWithContainer(symbol, "Registry")
+
+	if assert.NotNil(t, info.ContainerName) {
+		assert.Equal(t, "Registry", *info.ContainerName)
+	}
+	assert.Equal(t, lsp.SymbolKindField, info.Kind)
+	assert.Equal(t, symbol.GetIdRange().ToLSP(), info.Location.Range)
 }
 
 // testSymbol is a minimal Indexable implementation for protocol mapper tests.

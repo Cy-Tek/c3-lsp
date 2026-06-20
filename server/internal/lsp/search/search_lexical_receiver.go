@@ -67,18 +67,209 @@ func lexicalReceiverTypeExpressionForBareAccess(doc *document.Document, cursorPo
 		}
 	}
 
-	declarationPattern := regexp.MustCompile(`(?m)([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*\{[^;\n]*\})?(?:\s*[\*\?])?)\s+` + regexp.QuoteMeta(receiver) + `\s*(?:[=;,)])`)
+	declarationPattern := lexicalDeclarationPattern(receiver)
 	matches := declarationPattern.FindAllStringSubmatch(beforeCursor, -1)
 	if len(matches) == 0 {
 		return option.None[string]()
 	}
 
-	typeExpr := strings.TrimSpace(matches[len(matches)-1][1])
-	if typeExpr == "" {
-		return option.None[string]()
+	for i := len(matches) - 1; i >= 0; i-- {
+		typeExpr := strings.TrimSpace(matches[i][1])
+		if lexicalTypeExpressionIsDeclarationType(typeExpr) {
+			return option.Some(typeExpr)
+		}
 	}
 
-	return option.Some(typeExpr)
+	return option.None[string]()
+}
+
+// lexicalLocalVariableDeclarationForBareIdentifier returns the nearest obvious
+// local declaration for identifier in the textual function containing cursorPos.
+//
+// It exists for hover/definition recovery when a broken statement causes the
+// parsed current function to disappear or an earlier sibling range to overrun
+// the cursor. The scanner is intentionally limited to declarations before the
+// cursor in the current textual function so same-name locals from earlier
+// methods cannot leak in.
+func (s *Search) lexicalLocalVariableDeclarationForBareIdentifier(
+	doc *document.Document,
+	cursorPos symbols.Position,
+	state *l.ProjectState,
+	identifier string,
+) option.Option[*symbols.Variable] {
+	if identifier == "" {
+		return option.None[*symbols.Variable]()
+	}
+
+	source := doc.SourceCode.Text
+	cursorOffset := cursorPos.IndexIn(source)
+	if cursorOffset <= 0 || cursorOffset > len(source) {
+		return option.None[*symbols.Variable]()
+	}
+
+	functionStart := 0
+	if functionRange, ok := textualContainingFunctionRange(doc, cursorPos); ok {
+		if startOffset := functionRange.Start.IndexIn(source); startOffset >= 0 && startOffset < cursorOffset {
+			functionStart = startOffset
+		}
+	}
+
+	beforeCursor := source[functionStart:cursorOffset]
+	matches := lexicalDeclarationPattern(identifier).FindAllStringSubmatchIndex(beforeCursor, -1)
+	if len(matches) == 0 {
+		return option.None[*symbols.Variable]()
+	}
+
+	var match []int
+	typeExpr := ""
+	for i := len(matches) - 1; i >= 0; i-- {
+		candidate := matches[i]
+		if len(candidate) < 6 || candidate[2] < 0 || candidate[3] < 0 || candidate[4] < 0 || candidate[5] < 0 {
+			continue
+		}
+		candidateType := strings.TrimSpace(beforeCursor[candidate[2]:candidate[3]])
+		if !lexicalTypeExpressionIsDeclarationType(candidateType) {
+			continue
+		}
+		match = candidate
+		typeExpr = candidateType
+		break
+	}
+	if len(match) == 0 {
+		return option.None[*symbols.Variable]()
+	}
+
+	variableType := lexicalTypeFromExpression(typeExpr)
+	if variableType.IsNone() {
+		return option.None[*symbols.Variable]()
+	}
+
+	idStart := functionStart + match[4]
+	idEnd := functionStart + match[5]
+	declStart := functionStart + match[0]
+	declEnd := functionStart + match[1]
+	idRange := symbols.Range{
+		Start: doc.SourceCode.OffsetToPosition(idStart),
+		End:   doc.SourceCode.OffsetToPosition(idEnd),
+	}
+	docRange := symbols.Range{
+		Start: doc.SourceCode.OffsetToPosition(declStart),
+		End:   doc.SourceCode.OffsetToPosition(declEnd),
+	}
+
+	moduleName := ""
+	if currentModule := currentModuleAtPosition(doc.URI, cursorPos, state); currentModule.IsSome() {
+		moduleName = currentModule.Get().GetName()
+	}
+
+	variable := symbols.NewVariable(identifier, variableType.Get(), moduleName, doc.URI, idRange, docRange)
+	return option.Some(&variable)
+}
+
+// lexicalLocalVariableDeclarationsForPrefix returns textual local declarations
+// whose names match prefix and are visible before cursorPos in the current
+// function.
+//
+// It complements lexicalLocalVariableDeclarationForBareIdentifier for
+// completion lists. Parser-backed scope lookup can miss call-like callback
+// binders such as `map.@each(; typeid id, Value value)`, while users still
+// expect `val` to complete the visible `value` parameter. Keeping this scanner
+// bounded to the current textual function prevents same-name locals from
+// earlier sibling functions leaking into completion.
+func (s *Search) lexicalLocalVariableDeclarationsForPrefix(
+	doc *document.Document,
+	cursorPos symbols.Position,
+	state *l.ProjectState,
+	prefix string,
+) []*symbols.Variable {
+	source := doc.SourceCode.Text
+	cursorOffset := cursorPos.IndexIn(source)
+	if cursorOffset <= 0 || cursorOffset > len(source) {
+		return nil
+	}
+
+	functionStart := 0
+	if functionRange, ok := textualContainingFunctionRange(doc, cursorPos); ok {
+		if startOffset := functionRange.Start.IndexIn(source); startOffset >= 0 && startOffset < cursorOffset {
+			functionStart = startOffset
+		}
+	}
+
+	beforeCursor := source[functionStart:cursorOffset]
+	matches := lexicalAnyDeclarationPattern().FindAllStringSubmatchIndex(beforeCursor, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+
+	moduleName := ""
+	if currentModule := currentModuleAtPosition(doc.URI, cursorPos, state); currentModule.IsSome() {
+		moduleName = currentModule.Get().GetName()
+	}
+
+	var variables []*symbols.Variable
+	seen := make(map[string]bool)
+	for _, match := range matches {
+		if len(match) < 6 || match[2] < 0 || match[3] < 0 || match[4] < 0 || match[5] < 0 {
+			continue
+		}
+
+		typeExpr := strings.TrimSpace(beforeCursor[match[2]:match[3]])
+		if !lexicalTypeExpressionIsDeclarationType(typeExpr) {
+			continue
+		}
+
+		name := beforeCursor[match[4]:match[5]]
+		if !strings.HasPrefix(name, prefix) || seen[name] {
+			continue
+		}
+
+		variableType := lexicalTypeFromExpression(typeExpr)
+		if variableType.IsNone() {
+			continue
+		}
+
+		idStart := functionStart + match[4]
+		idEnd := functionStart + match[5]
+		declStart := functionStart + match[0]
+		declEnd := functionStart + match[1]
+		idRange := symbols.Range{
+			Start: doc.SourceCode.OffsetToPosition(idStart),
+			End:   doc.SourceCode.OffsetToPosition(idEnd),
+		}
+		docRange := symbols.Range{
+			Start: doc.SourceCode.OffsetToPosition(declStart),
+			End:   doc.SourceCode.OffsetToPosition(declEnd),
+		}
+
+		variable := symbols.NewVariable(name, variableType.Get(), moduleName, doc.URI, idRange, docRange)
+		variables = append(variables, &variable)
+		seen[name] = true
+	}
+
+	return variables
+}
+
+func lexicalDeclarationPattern(identifier string) *regexp.Regexp {
+	return regexp.MustCompile(`(?m)([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*\{[^;\n]*\})?(?:\s*[\*\?])*)\s+(` + regexp.QuoteMeta(identifier) + `)\s*(?:[=;,)])`)
+}
+
+func lexicalAnyDeclarationPattern() *regexp.Regexp {
+	return regexp.MustCompile(`(?m)([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*\{[^;\n]*\})?(?:\s*[\*\?])*)\s+([@$#]?[A-Za-z_$][A-Za-z0-9_$]*)\s*(?:[=;,)])`)
+}
+
+func lexicalTypeExpressionIsDeclarationType(typeExpr string) bool {
+	typeName, ok := firstTypeName(typeExpr)
+	if !ok {
+		return false
+	}
+
+	switch typeName {
+	case "catch", "try", "if", "else", "for", "foreach", "while", "switch", "case", "return", "defer",
+		"import", "module":
+		return false
+	default:
+		return true
+	}
 }
 
 // lexicalTypeFromExpression parses the small type-expression subset recognized
@@ -151,7 +342,7 @@ func lexicalGenericArgumentsFromExpression(typeExpr string) []symbols.Type {
 // written as `&self`, so there is no local `Type self` declaration for the
 // ordinary lexical declaration scan to find; the type lives in `Type.method`.
 func lexicalSelfReceiverTypeForBareAccess(beforeCursor string) option.Option[string] {
-	methodPattern := regexp.MustCompile(`(?ms)(?:^|\n)\s*(?:fn|macro)\s+[^{;\n]*?([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*[\*\?])?)\s*\.\s*[@$#]?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*(?:&\s*)?self(?:\s*[,)]|$)`)
+	methodPattern := regexp.MustCompile(`(?ms)(?:^|\n)\s*(?:fn|macro)\s+[^{;\n]*?([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*[\*\?])*)\s*\.\s*[@$#]?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*(?:&\s*)?self(?:\s*[,)]|$)`)
 	matches := methodPattern.FindAllStringSubmatch(beforeCursor, -1)
 	if len(matches) == 0 {
 		return option.None[string]()

@@ -140,6 +140,24 @@ fn void render()
 	assert.Equal(t, "Answers", result.Get().GetGenericArgument(0).GetName())
 }
 
+func TestLexicalReceiverSemanticTypeForBareAccess_preservesPointerOptionalReceiver(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+
+struct SystemDescriptor {}
+
+fn void render()
+{
+	SystemDescriptor*? descriptor = maybe();
+	descriptor.|||
+}`)
+	doc := document.NewDocument("app.c3", source)
+
+	result := lexicalReceiverSemanticTypeForBareAccess(&doc, position, "descriptor")
+
+	require.True(t, result.IsSome())
+	assert.Equal(t, "SystemDescriptor*?", result.Get().String())
+}
+
 func TestBuildCompletionList_bare_dot_after_if_uses_lexical_receiver_fallback(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -181,6 +199,40 @@ fn void process_input()
 	assert.Contains(t, lexicalReceiverTypeCandidates("event::Event", "app.c3", position, &state.state), "sdl3::event::Event")
 	assert.Contains(t, labels, "type")
 	assert.Contains(t, labels, "Event.requests_quit")
+}
+
+func TestBuildCompletionList_selfMemberPrefixDoesNotReturnKeywordFallback(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module ge2d::ecs;
+
+struct Entity
+{
+	int id;
+}
+
+fn bool Entity.eq(self, Entity other) @operator(==)
+{
+	self.i|||
+}`)
+	state.registerDoc("entity.c3", source)
+
+	completionList := search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "entity.c3",
+		},
+		&state.state,
+	)
+
+	assertCompletionKind(t, completionList, "id", protocol.CompletionItemKindField)
+	assertCompletionLabelMissing(t, completionList, "if")
+
+	item := requireCompletionItem(t, completionList, "id")
+	textEdit, ok := item.TextEdit.(protocol.TextEdit)
+	require.True(t, ok, "member prefix completions should provide explicit replacement ranges for clients")
+	assert.Equal(t, "id", textEdit.NewText)
+	assert.Equal(t, protocol_utils.NewLSPRange(9, 6, 9, 7), textEdit.Range)
 }
 
 func TestLexicalReceiverIndexableForBareAccess_resolves_unqualified_global_receiver_type(t *testing.T) {
@@ -2449,7 +2501,7 @@ func TestBuildCompletionList_struct_suggest_members_starting_with_prefix(t *test
 
 	assert.Equal(t, 1, len(filteredCompletionList))
 	assert.Equal(t, []protocol.CompletionItem{
-		{Label: "width", Kind: &expectedKind, Detail: cast.ToPtr("int")},
+		CreateAccessCompletionItem("width", expectedKind, "int", protocol_utils.NewLSPRange(4, 7, 4, 8)),
 	},
 		filteredCompletionList)
 }
@@ -2530,7 +2582,7 @@ func TestBuildCompletionList_struct_suggest_members_with_prefix_of_substruct(t *
 
 	assert.Equal(t, 1, len(filteredCompletionList))
 	assert.Equal(t, []protocol.CompletionItem{
-		{Label: "red", Kind: &expectedKind, Detail: cast.ToPtr("int")},
+		CreateAccessCompletionItem("red", expectedKind, "int", protocol_utils.NewLSPRange(6, 13, 6, 14)),
 	},
 		filteredCompletionList)
 }
@@ -2653,7 +2705,7 @@ func TestBuildCompletionList_enums(t *testing.T) {
 				"Find matching enum enumerables",
 				"Color.COB",
 				[]protocol.CompletionItem{
-					CreateCompletionItem("COBALT", protocol.CompletionItemKindEnumMember, "Enum Value"),
+					CreateAccessCompletionItem("COBALT", protocol.CompletionItemKindEnumMember, "Enum Value", protocol_utils.NewLSPRange(4, 6, 4, 9)),
 				},
 			},
 		}
@@ -2699,15 +2751,15 @@ func TestBuildCompletionList_enums(t *testing.T) {
 				"Find associated values on explicit constant",
 				"Color.RED.a",
 				[]protocol.CompletionItem{
-					CreateCompletionItem("abc", protocol.CompletionItemKindVariable, "float"),
-					CreateCompletionItem("assoc", protocol.CompletionItemKindVariable, "int"),
+					CreateAccessCompletionItem("abc", protocol.CompletionItemKindVariable, "float", protocol_utils.NewLSPRange(6, 10, 6, 11)),
+					CreateAccessCompletionItem("assoc", protocol.CompletionItemKindVariable, "int", protocol_utils.NewLSPRange(6, 10, 6, 11)),
 				}},
 
 			{
 				"Find matching associated values on explicit constant",
 				"Color.RED.asso",
 				[]protocol.CompletionItem{
-					CreateCompletionItem("assoc", protocol.CompletionItemKindVariable, "int"),
+					CreateAccessCompletionItem("assoc", protocol.CompletionItemKindVariable, "int", protocol_utils.NewLSPRange(6, 10, 6, 14)),
 				}},
 
 			{
@@ -2715,8 +2767,8 @@ func TestBuildCompletionList_enums(t *testing.T) {
 				`Color clr = Color.RED;
 clr.a`,
 				[]protocol.CompletionItem{
-					CreateCompletionItem("abc", protocol.CompletionItemKindVariable, "float"),
-					CreateCompletionItem("assoc", protocol.CompletionItemKindVariable, "int"),
+					CreateAccessCompletionItem("abc", protocol.CompletionItemKindVariable, "float", protocol_utils.NewLSPRange(7, 4, 7, 5)),
+					CreateAccessCompletionItem("assoc", protocol.CompletionItemKindVariable, "int", protocol_utils.NewLSPRange(7, 4, 7, 5)),
 				}},
 
 			{
@@ -2724,7 +2776,7 @@ clr.a`,
 				`Color clr = Color.RED;
 clr.asso`,
 				[]protocol.CompletionItem{
-					CreateCompletionItem("assoc", protocol.CompletionItemKindVariable, "int"),
+					CreateAccessCompletionItem("assoc", protocol.CompletionItemKindVariable, "int", protocol_utils.NewLSPRange(7, 4, 7, 8)),
 				}},
 		}
 
@@ -3486,7 +3538,7 @@ func TestBuildCompletionList_distinct(t *testing.T) {
 			`,
 			expression: "x.fie",
 			expected: []protocol.CompletionItem{
-				{Label: "field", Kind: &fieldKind, Detail: cast.ToPtr("int"), Documentation: nil},
+				CreateAccessCompletionItem("field", fieldKind, "int", protocol_utils.NewLSPRange(19, 2, 19, 5)),
 			}},
 		{
 			name: "Finds matching methods on instance of inline typedef of struct",
@@ -4079,6 +4131,20 @@ func TestBuildCompletionList_interfaces(t *testing.T) {
 
 func CreateCompletionItem(label string, kind protocol.CompletionItemKind, detail string) protocol.CompletionItem {
 	return protocol.CompletionItem{Label: label, Kind: &kind, Detail: &detail, Documentation: nil}
+}
+
+func CreateAccessCompletionItem(label string, kind protocol.CompletionItemKind, detail string, editRange protocol.Range) protocol.CompletionItem {
+	return protocol.CompletionItem{
+		Label:         label,
+		Kind:          &kind,
+		Detail:        &detail,
+		Documentation: nil,
+		FilterText:    cast.ToPtr(label),
+		TextEdit: protocol.TextEdit{
+			NewText: label,
+			Range:   editRange,
+		},
+	}
 }
 
 func CreateCompletionItemWithDoc(label string, kind protocol.CompletionItemKind, detail string, doc string) protocol.CompletionItem {
@@ -5034,6 +5100,83 @@ func TestBuildCompletionList_macroReturnChainSuggestsPoolMembersAndMethods(t *te
 	})
 }
 
+func TestBuildCompletionList_memberPrefixAtEndOfIncompleteStatements(t *testing.T) {
+	complete := func(useLine string) []protocol.CompletionItem {
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		source, position := parseBodyWithCursor(`module ge2d::ecs;
+import std::collections::map;
+
+struct SystemDescriptor
+{
+	int id;
+}
+
+struct Registry
+{
+	HashMap{typeid, SystemDescriptor} systems;
+}
+
+macro bool Registry.remove_system(&self, $SystemType)
+{
+` + useLine + `
+	if (catch self.systems.get_ref())
+	{
+		return false;
+	}
+	return true;
+}`)
+		state.registerDoc("registry.c3", source)
+		state.registerDoc("hashmap.c3", `module std::collections::map <Key, Value>;
+
+struct HashMap
+{
+	int count;
+}
+
+fn Value? HashMap.get(&map, Key key) @operator([]) { return null; }
+fn Value*? HashMap.get_ref(&map, Key key) @operator(&[]) { return null; }
+fn bool HashMap.set(&map, Key key, Value value) @operator([]=) { return false; }
+`)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "registry.c3",
+			},
+			&state.state,
+		))
+	}
+
+	tests := []struct {
+		name    string
+		useLine string
+	}{
+		{
+			name:    "local declaration assignment",
+			useLine: "\tSystemDescriptor* descriptor = self.systems.g|||",
+		},
+		{
+			name:    "plain assignment",
+			useLine: "\tdescriptor = self.systems.g|||",
+		},
+		{
+			name:    "return expression",
+			useLine: "\treturn self.systems.g|||",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			completionList := complete(test.useLine)
+
+			assertCompletionLabels(t, completionList, "HashMap.get", "HashMap.get_ref")
+			assertCompletionLabelMissing(t, completionList, "HashMap.set")
+			assertCompletionLabelMissing(t, completionList, "Registry")
+		})
+	}
+}
+
 func TestBuildCompletionList_macroReturnChainBareDotAcrossFiles(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -5184,6 +5327,121 @@ fn YearHarness? initialize_year()
 	assertCompletionLabels(t, completionList, "year")
 	assertCompletionKind(t, completionList, "year", protocol.CompletionItemKindField)
 	assertCompletionLabels(t, completionList, "YearHarness.deinit")
+}
+
+func TestBuildCompletionList_optionalPointerInlineCatchNestedMemberPrefix(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	_, position := registerRegistryOptionalDescriptorFixture(&state, "\tdescriptor.free(self.allocator, descriptor.|||)")
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "registry.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "internal", "SystemDescriptor.free")
+	assertCompletionKind(t, completionList, "internal", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "SystemDescriptor.free", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_eachParameterPrefixPrefersCurrentCallbackParameter(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := parseBodyWithCursor(`module ge2d::ecs;
+
+struct SystemDescriptor
+{
+	void* internal;
+}
+
+struct PoolDescriptor
+{
+	void* inner_pool;
+}
+
+fn bool SystemDescriptor.initialized(&self) { return true; }
+fn void SystemDescriptor.update(&self, void* internal) {}
+fn bool PoolDescriptor.initialized(&self) { return true; }
+
+struct Registry
+{
+	PoolDescriptor[MAX_COMPONENTS] component_pools;
+	HashMap{typeid, SystemDescriptor} systems;
+}
+
+fn void Registry.update(&self)
+{
+	foreach (&descriptor : self.component_pools)
+	{
+		if (descriptor.initialized()) {}
+	}
+
+	self.systems.@each(; typeid id, SystemDescriptor descriptor)
+	{
+		descriptor.i|||
+	};
+}`)
+	state.registerDoc("registry.c3", source)
+	state.registerDoc("hashmap.c3", `module std::collections::map <Key, Value>;
+
+struct HashMap
+{
+	int count;
+}
+`)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "registry.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "internal", "SystemDescriptor.initialized")
+	assertCompletionLabelMissing(t, completionList, "inner_pool")
+	assertCompletionLabelMissing(t, completionList, "PoolDescriptor.initialized")
+}
+
+func TestBuildCompletionList_eachCallbackParameterNameInsideCurrentMethod(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	_, position := registerRegistryEachDescriptorFixture(&state, "\t\tdesc|||")
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "registry.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "descriptor")
+}
+
+func TestBuildCompletionList_eachCallbackParameterBareDotInsideCurrentMethod(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	_, position := registerRegistryEachDescriptorFixture(&state, "\t\tdescriptor.|||")
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "registry.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "internal", "SystemDescriptor.initialized", "SystemDescriptor.update")
+	assertCompletionKind(t, completionList, "internal", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "SystemDescriptor.update", protocol.CompletionItemKindMethod)
+	assertCompletionLabelMissing(t, completionList, "inner_pool")
+	assertCompletionLabelMissing(t, completionList, "PoolDescriptor.initialized")
 }
 
 func TestBuildCompletionList_locals_and_generic_methods_inside_pool_block(t *testing.T) {
@@ -7442,6 +7700,35 @@ fn void render() {
 	assert.Contains(t, labels, "Renderer.destroy")
 	assert.Contains(t, labels, "Renderer.present")
 	assert.Contains(t, labels["Renderer.clear"], protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_aliasReceiverMethodOnResolvedAlias(t *testing.T) {
+	state := NewTestState()
+	_, position := registerIndexedSignatureFixture(&state, `module ge2d::ecs;
+import std::collections::bitset;
+
+const int MAX_COMPONENTS = 64;
+alias Signature = bitset::BitSet{MAX_COMPONENTS};
+
+fn bool Signature.contains_all(&self, Signature other) { return true; }
+
+fn void system_ready()
+{
+	Signature signature;
+	signature.co|||
+}`)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "registry.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "Signature.contains_all")
+	assertCompletionKind(t, completionList, "Signature.contains_all", protocol.CompletionItemKindMethod)
 }
 
 func TestBuildCompletionList_receiverMethodIndexFiltersUnimportedMethodModule(t *testing.T) {

@@ -97,6 +97,19 @@ func SymbolInformationFromIndexable(symbol symbols.Indexable) lsp.SymbolInformat
 	return symbolInformationFromIndexable(symbol, nil)
 }
 
+// SymbolInformationFromIndexableWithContainer converts symbol into an LSP
+// SymbolInformation and sets the display-only containerName field when
+// containerName is non-empty. Callers are responsible for carrying the logical
+// scope during traversal because many C3 child symbols do not store their owner
+// directly.
+func SymbolInformationFromIndexableWithContainer(symbol symbols.Indexable, containerName string) lsp.SymbolInformation {
+	if containerName == "" {
+		return SymbolInformationFromIndexable(symbol)
+	}
+
+	return symbolInformationFromIndexable(symbol, &containerName)
+}
+
 // documentSymbolsFromIndexables preserves source traversal order while mapping
 // each child-like C3 symbol into a recursive LSP document symbol.
 func documentSymbolsFromIndexables(indexables []symbols.Indexable) []lsp.DocumentSymbol {

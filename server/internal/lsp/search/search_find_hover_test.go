@@ -219,6 +219,40 @@ macro void Registry.add_component(&self, Entity entity)
 	assert.NotContains(t, contents.Value, "std::core::mem")
 }
 
+func TestProjectState_FindHoverInformation_aliasReceiverMethodOnResolvedAlias(t *testing.T) {
+	state := NewTestState()
+	_, position := registerIndexedSignatureFixture(&state, `module ge2d::ecs;
+import std::collections::bitset;
+
+const int MAX_COMPONENTS = 64;
+alias Signature = bitset::BitSet{MAX_COMPONENTS};
+
+<*
+ Test whether this signature contains every bit set in another signature.
+*>
+fn bool Signature.contains_all(&self, Signature other) { return true; }
+
+fn void system_ready()
+{
+	Signature signature;
+	signature.contains_|||all(signature);
+}`)
+
+	search := NewSearchWithoutLog()
+	hover := search.FindHoverInformation("registry.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "registry.c3"},
+			Position:     position.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, hover.IsSome())
+	contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "fn bool Signature.contains_all")
+	assert.Contains(t, contents.Value, "Test whether this signature contains every bit set in another signature.")
+}
+
 func TestProjectState_FindHoverInformation_macroReturnChainMethod(t *testing.T) {
 	state := NewTestState()
 	_, position := registerMacroReturnChainFixture(&state, macroReturnChainFixtureSource(
@@ -259,6 +293,44 @@ func TestProjectState_FindHoverInformation_macroReturnChainCalleeStillShowsMacro
 	require.True(t, ok)
 	assert.Contains(t, contents.Value, "macro Registry.get_pool")
 	assert.NotContains(t, contents.Value, "fn Type* Pool.get_ref")
+}
+
+func TestProjectState_FindHoverInformation_optionalPointerInlineCatchNestedMemberPrefix(t *testing.T) {
+	state := NewTestState()
+	_, position := registerRegistryOptionalDescriptorFixture(&state, "\tdescriptor.free(self.allocator, desc|||riptor.)")
+
+	search := NewSearchWithoutLog()
+	hover := search.FindHoverInformation("registry.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "registry.c3"},
+			Position:     position.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, hover.IsSome(), "descriptor hover should resolve inside incomplete nested member access")
+	contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "SystemDescriptor* descriptor")
+	assert.NotContains(t, contents.Value, "SystemDescriptor*? descriptor")
+}
+
+func TestProjectState_FindHoverInformation_eachCallbackMethodInsideCurrentMethod(t *testing.T) {
+	state := NewTestState()
+	_, position := registerRegistryEachDescriptorFixture(&state, "\t\tdescriptor.upd|||ate(self, delta_time);")
+
+	search := NewSearchWithoutLog()
+	hover := search.FindHoverInformation("registry.c3", &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: "registry.c3"},
+			Position:     position.ToLSPPosition(),
+		},
+	}, &state.state)
+
+	require.True(t, hover.IsSome(), "update hover should resolve through the current @each callback parameter")
+	contents, ok := hover.Get().Contents.(protocol.MarkupContent)
+	require.True(t, ok)
+	assert.Contains(t, contents.Value, "fn void SystemDescriptor.update")
+	assert.NotContains(t, contents.Value, "PoolDescriptor")
 }
 
 func TestProjectState_FindHoverInformation_module_references(t *testing.T) {

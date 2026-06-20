@@ -108,9 +108,13 @@ func (f Function) GetTypeIdentifier() string {
 	return f.typeIdentifier
 }
 
+// GetKind reports the LSP completion kind that should also drive document and
+// workspace symbol presentation. C3 receiver-bound macros are stored as macros
+// with a type identifier, so receiver metadata takes precedence over the broad
+// function type bucket.
 func (f Function) GetKind() protocol.CompletionItemKind {
-	switch f.fType {
-	case Method:
+	switch {
+	case f.typeIdentifier != "":
 		return protocol.CompletionItemKindMethod
 
 	default:

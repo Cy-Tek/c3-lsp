@@ -81,6 +81,18 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 	}
 
 	searchResult := self.findClosestSymbolDeclaration(searchParams, state, FindDebugger{enabled: self.debugEnabled, depth: 0})
+	if !searchParams.HasAccessPath() {
+		if lexicalSymbol := self.preferredLexicalLocalVariable(
+			doc,
+			position,
+			state,
+			searchParams.Symbol(),
+			searchResult.result,
+			FindDebugger{enabled: self.debugEnabled, depth: 0},
+		); lexicalSymbol.IsSome() {
+			return lexicalSymbol
+		}
+	}
 	if searchResult.result.IsSome() {
 		return option.Some(self.refineFoundSymbol(
 			searchResult.result.Get(),
@@ -89,6 +101,12 @@ func (self Search) FindSymbolDeclarationInWorkspace(
 			position,
 			FindDebugger{enabled: self.debugEnabled, depth: 0},
 		))
+	}
+	if c3.IsLanguageKeyword(searchParams.Symbol()) {
+		return searchResult.result
+	}
+	if recoveredSymbol := self.findSymbolDeclarationWithRecoveredStatement(doc, position, state, FindDebugger{enabled: self.debugEnabled, depth: 0}); recoveredSymbol.IsSome() {
+		return recoveredSymbol
 	}
 
 	return searchResult.result
@@ -233,13 +251,103 @@ func (s *Search) FindHoverInformation(docURI string, params *protocol.HoverParam
 	}
 
 	foundSymbolOption := s.findClosestSymbolDeclaration(search, state, FindDebugger{depth: 0})
+	if !search.HasAccessPath() {
+		if lexicalSymbol := s.preferredLexicalLocalVariable(
+			doc,
+			pos,
+			state,
+			search.Symbol(),
+			foundSymbolOption.result,
+			FindDebugger{depth: 0},
+		); lexicalSymbol.IsSome() {
+			return hoverForSymbol(lexicalSymbol.Get())
+		}
+	}
 	if foundSymbolOption.IsNone() {
+		if recoveredSymbol := s.findSymbolDeclarationWithRecoveredStatement(doc, pos, state, FindDebugger{depth: 0}); recoveredSymbol.IsSome() {
+			return hoverForSymbol(recoveredSymbol.Get())
+		}
 		return option.None[protocol.Hover]()
 	}
 
 	foundSymbol := s.refineFoundSymbol(foundSymbolOption.Get(), doc, state, pos, FindDebugger{depth: 0})
 
 	return hoverForSymbol(foundSymbol)
+}
+
+// findSymbolDeclarationWithRecoveredStatement retries a failed symbol lookup in
+// an isolated speculative document where the current incomplete statement has
+// been made parseable. Completion, hover, and definition all depend on local
+// scopes surviving while the user is mid-expression; sharing this recovery keeps
+// those features from diverging.
+func (s Search) findSymbolDeclarationWithRecoveredStatement(
+	doc *document.Document,
+	position symbols.Position,
+	state *l.ProjectState,
+	debugger FindDebugger,
+) option.Option[symbols.Indexable] {
+	recoveredDoc, recoveredPosition, recoveredState := s.retryWithRecoveredStatement(doc, position, state)
+	if recoveredDoc == nil || recoveredState == nil {
+		return option.None[symbols.Indexable]()
+	}
+
+	recoveredModules := recoveredState.GetUnitModulesByDoc(doc.URI)
+	if recoveredModules == nil {
+		return option.None[symbols.Indexable]()
+	}
+
+	searchParams := search_params.BuildSearchBySymbolUnderCursor(
+		recoveredDoc,
+		*recoveredModules,
+		recoveredPosition,
+	)
+	searchResult := s.findClosestSymbolDeclaration(searchParams, recoveredState, debugger.goIn())
+	if searchResult.result.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+
+	return option.Some(s.refineFoundSymbol(
+		searchResult.result.Get(),
+		recoveredDoc,
+		recoveredState,
+		recoveredPosition,
+		debugger.goIn(),
+	))
+}
+
+// preferredLexicalLocalVariable returns a request-local declaration recovered
+// from the current textual function when it is closer to the cursor than the
+// parser-backed result, or when parser-backed lookup found nothing. This keeps
+// hover and definition stable while a broken expression makes tree-sitter lose
+// the current function or over-extend an earlier sibling function range.
+func (s Search) preferredLexicalLocalVariable(
+	doc *document.Document,
+	position symbols.Position,
+	state *l.ProjectState,
+	symbolName string,
+	found option.Option[symbols.Indexable],
+	debugger FindDebugger,
+) option.Option[symbols.Indexable] {
+	lexicalVariable := s.lexicalLocalVariableDeclarationForBareIdentifier(doc, position, state, symbolName)
+	if lexicalVariable.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+
+	lexical := lexicalVariable.Get()
+	if found.IsSome() {
+		foundSymbol := found.Get()
+		if foundSymbol.GetIdRange() == lexical.GetIdRange() {
+			return option.None[symbols.Indexable]()
+		}
+		if !positionAfter(lexical.GetIdRange().Start, foundSymbol.GetIdRange().Start) {
+			return option.None[symbols.Indexable]()
+		}
+	}
+	if !positionAfter(position, lexical.GetIdRange().Start) {
+		return option.None[symbols.Indexable]()
+	}
+
+	return option.Some(s.refineFoundSymbol(lexical, doc, state, position, debugger))
 }
 
 // hoverForSymbol builds the protocol hover shared by normal symbol lookup and

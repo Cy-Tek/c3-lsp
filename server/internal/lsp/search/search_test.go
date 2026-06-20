@@ -321,6 +321,170 @@ enum ComponentType : int
 	return systemSource, position
 }
 
+// registerRegistryOptionalDescriptorFixture registers the small ECS registry
+// shape needed for optional-pointer descriptor flow tests. The cursor marker
+// belongs in markedUseLine, which is inserted after the escaping catch guard in
+// Registry.remove_system.
+func registerRegistryOptionalDescriptorFixture(state *TestState, markedUseLine string) (string, symbols.Position) {
+	registrySource, position := parseBodyWithCursor(`module ge2d::ecs;
+import std::collections::map;
+
+	struct SystemDescriptor
+	{
+		void* internal;
+	}
+
+	struct PoolDescriptor
+	{
+		void* inner_pool;
+	}
+
+	fn void SystemDescriptor.free(&self, Allocator allocator, SystemDescriptor* other) {}
+	fn bool PoolDescriptor.initialized(&self) { return true; }
+	fn void PoolDescriptor.free_pool(&self, Allocator allocator, void* inner_pool) {}
+
+	struct Registry
+	{
+		Allocator allocator;
+		PoolDescriptor[MAX_COMPONENTS] component_pools;
+		HashMap{typeid, SystemDescriptor} systems;
+	}
+
+	fn void Registry.free(&self)
+	{
+		foreach (&descriptor : self.component_pools)
+		{
+			if (descriptor.initialized())
+			{
+				descriptor.free_pool(self.allocator, descriptor.inner_pool);
+			}
+		}
+
+		self.systems.@each(; typeid id, SystemDescriptor descriptor)
+		{
+			descriptor.free(self.allocator, descriptor.internal);
+		};
+	}
+
+	macro Registry.get_pool(&self, ComponentType $component_type)
+	{
+		var $Type = $Typefrom($component_type.linked_type);
+		const int COMPONENT_ID = component_type_id($component_type);
+
+		PoolDescriptor* descriptor = &self.component_pools[COMPONENT_ID];
+
+		if (!descriptor.initialized())
+		{
+			*descriptor = create_pool_descriptor($component_type, self.allocator);
+		}
+
+		return descriptor.get_pool($Type);
+	}
+
+	macro bool Registry.remove_system(&self, $SystemType)
+	{
+		SystemDescriptor*? descriptor = self.systems.get_ref($SystemType::typeid);
+		if (catch descriptor) return false;
+
+` + markedUseLine + `
+	return @ok(self.systems.remove($SystemType::typeid));
+}`)
+	state.registerDoc("registry.c3", registrySource)
+	state.registerDoc("hashmap.c3", `module std::collections::map <Key, Value>;
+
+struct HashMap
+{
+	int count;
+}
+
+fn Value*? HashMap.get_ref(&map, Key key) @operator(&[]) { return null; }
+fn void? HashMap.remove(&map, Key key) { return; }
+`)
+
+	return registrySource, position
+}
+
+// registerRegistryEachDescriptorFixture registers the repeated-descriptor
+// registry shape used by game_engine_2d. The cursor marker belongs in
+// markedUseLine, which is inserted inside Registry.update's HashMap.@each
+// callback. Earlier methods intentionally declare PoolDescriptor locals with
+// the same name so tests catch parser-backed scope recovery that binds to the
+// wrong sibling declaration instead of the current callback parameter.
+func registerRegistryEachDescriptorFixture(state *TestState, markedUseLine string) (string, symbols.Position) {
+	registrySource, position := parseBodyWithCursor(`module ge2d::ecs;
+import std::collections::map;
+
+struct SystemDescriptor
+{
+	void* internal;
+}
+
+struct PoolDescriptor
+{
+	void* inner_pool;
+}
+
+fn bool SystemDescriptor.initialized(&self) { return true; }
+fn void SystemDescriptor.update(&self, Registry* registry, double delta_time) {}
+fn bool PoolDescriptor.initialized(&self) { return true; }
+fn void PoolDescriptor.free_pool(&self, Allocator allocator, void* inner_pool) {}
+
+struct Registry
+{
+	Allocator allocator;
+	PoolDescriptor[MAX_COMPONENTS] component_pools;
+	HashMap{typeid, SystemDescriptor} systems;
+}
+
+fn void Registry.free(&self)
+{
+	foreach (&descriptor : self.component_pools)
+	{
+		if (descriptor.initialized())
+		{
+			descriptor.free_pool(self.allocator, descriptor.inner_pool);
+		}
+	}
+
+	self.systems.@each(; typeid id, SystemDescriptor descriptor)
+	{
+		descriptor.initialized();
+	};
+}
+
+macro Registry.get_pool(&self, ComponentType $component_type)
+{
+	var $Type = $Typefrom($component_type.linked_type);
+	const int COMPONENT_ID = component_type_id($component_type);
+	PoolDescriptor* descriptor = &self.component_pools[COMPONENT_ID];
+
+	if (!descriptor.initialized())
+	{
+		*descriptor = create_pool_descriptor($component_type, self.allocator);
+	}
+
+	return descriptor.get_pool($Type);
+}
+
+fn void Registry.update(&self, double delta_time = 0.0)
+{
+	self.systems.@each(; typeid id, SystemDescriptor descriptor)
+	{
+` + markedUseLine + `
+	};
+}`)
+	state.registerDoc("registry.c3", registrySource)
+	state.registerDoc("hashmap.c3", `module std::collections::map <Key, Value>;
+
+struct HashMap
+{
+	int count;
+}
+`)
+
+	return registrySource, position
+}
+
 func createParser() p.Parser {
 	logger := &commonlog.MockLogger{}
 	return p.NewParser(logger)

@@ -36,21 +36,31 @@ func workspaceSymbolsForQuery(state *project_state.ProjectState, query string, s
 	query = strings.ToLower(query)
 
 	var infos []protocol.SymbolInformation
-	for _, symbol := range workspaceIndexables(state) {
-		if !workspaceSymbolMatchesQuery(symbol, query) {
+	for _, candidate := range workspaceIndexables(state) {
+		if !workspaceSymbolMatchesQuery(candidate, query) {
 			continue
 		}
 
-		info := lsp_protocol.SymbolInformationFromIndexable(symbol)
-		info.Location = symbolLocation(symbol, stdlibPath)
+		info := lsp_protocol.SymbolInformationFromIndexableWithContainer(candidate.symbol, candidate.containerName)
+		info.Location = symbolLocation(candidate.symbol, stdlibPath)
 		infos = append(infos, info)
 	}
 
 	return infos
 }
 
+// workspaceSymbolCandidate pairs a searchable workspace symbol with the
+// display scope that should be sent as LSP SymbolInformation.containerName.
+// Workspace traversal carries this context explicitly because local child
+// symbols such as fields and enum members only store their module, not their
+// structural owner.
+type workspaceSymbolCandidate struct {
+	symbol        symbols.Indexable
+	containerName string
+}
+
 // workspaceIndexables flattens all indexed project documents in stable order.
-func workspaceIndexables(state *project_state.ProjectState) []symbols.Indexable {
+func workspaceIndexables(state *project_state.ProjectState) []workspaceSymbolCandidate {
 	allModules := state.GetAllUnitModules()
 	docIDs := make([]string, 0, len(allModules))
 	for docID := range allModules {
@@ -58,7 +68,7 @@ func workspaceIndexables(state *project_state.ProjectState) []symbols.Indexable 
 	}
 	slices.Sort(docIDs)
 
-	var indexables []symbols.Indexable
+	var indexables []workspaceSymbolCandidate
 	for _, docID := range docIDs {
 		for _, module := range symbols.SortModulesByRange(allModules[docID].Modules()) {
 			indexables = append(indexables, workspaceIndexablesFromModule(module)...)
@@ -69,13 +79,16 @@ func workspaceIndexables(state *project_state.ProjectState) []symbols.Indexable 
 }
 
 // workspaceIndexablesFromModule returns module-level searchable symbols.
-func workspaceIndexablesFromModule(module *symbols.Module) []symbols.Indexable {
-	indexables := []symbols.Indexable{module}
+func workspaceIndexablesFromModule(module *symbols.Module) []workspaceSymbolCandidate {
+	indexables := []workspaceSymbolCandidate{{symbol: module}}
 	for _, child := range sortedIndexables(module.Children()) {
-		indexables = append(indexables, workspaceIndexablesFromTopLevel(child)...)
+		indexables = append(indexables, workspaceIndexablesFromTopLevel(child, module.GetName())...)
 	}
 	for _, nestedScope := range sortedIndexables(module.NestedScopes()) {
-		indexables = append(indexables, nestedScope)
+		indexables = append(indexables, workspaceSymbolCandidate{
+			symbol:        nestedScope,
+			containerName: containerNameForSymbol(nestedScope, module.GetName()),
+		})
 	}
 
 	return indexables
@@ -83,10 +96,14 @@ func workspaceIndexablesFromModule(module *symbols.Module) []symbols.Indexable {
 
 // workspaceIndexablesFromTopLevel includes descendants of type-like top-level
 // symbols, while deliberately not traversing function-local scopes.
-func workspaceIndexablesFromTopLevel(symbol symbols.Indexable) []symbols.Indexable {
-	indexables := []symbols.Indexable{symbol}
+func workspaceIndexablesFromTopLevel(symbol symbols.Indexable, containerName string) []workspaceSymbolCandidate {
+	symbolContainer := containerNameForSymbol(symbol, containerName)
+	indexables := []workspaceSymbolCandidate{{
+		symbol:        symbol,
+		containerName: symbolContainer,
+	}}
 	for _, child := range sortedIndexables(symbol.Children()) {
-		indexables = append(indexables, workspaceIndexablesFromTopLevel(child)...)
+		indexables = append(indexables, workspaceIndexablesFromTopLevel(child, childContainerName(symbol))...)
 	}
 
 	return indexables
@@ -99,12 +116,34 @@ func sortedIndexables(indexables []symbols.Indexable) []symbols.Indexable {
 }
 
 // workspaceSymbolMatchesQuery reports whether symbol should appear for query.
-func workspaceSymbolMatchesQuery(symbol symbols.Indexable, query string) bool {
+func workspaceSymbolMatchesQuery(candidate workspaceSymbolCandidate, query string) bool {
 	if query == "" {
 		return true
 	}
 
+	symbol := candidate.symbol
 	return strings.Contains(strings.ToLower(symbol.GetName()), query) ||
 		strings.Contains(strings.ToLower(symbol.GetFQN()), query) ||
-		strings.Contains(strings.ToLower(symbol.GetModuleString()), query)
+		strings.Contains(strings.ToLower(symbol.GetModuleString()), query) ||
+		strings.Contains(strings.ToLower(candidate.containerName), query)
+}
+
+// containerNameForSymbol returns the LSP display container for symbol when its
+// parent traversal scope is parentContainer. Receiver-bound functions are
+// displayed under their receiver type or alias; ordinary symbols inherit the
+// container carried by traversal.
+func containerNameForSymbol(symbol symbols.Indexable, parentContainer string) string {
+	if function, ok := symbol.(*symbols.Function); ok && function.GetTypeIdentifier() != "" {
+		return function.GetTypeIdentifier()
+	}
+
+	return parentContainer
+}
+
+// childContainerName returns the display scope to use for direct children of
+// symbol. Function children are parameters and locals, so their container is
+// the callable display name. Type-like children use the symbol's own simple
+// display name.
+func childContainerName(symbol symbols.Indexable) string {
+	return symbol.GetName()
 }

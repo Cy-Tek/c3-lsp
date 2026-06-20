@@ -71,7 +71,16 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 
 	result := s.findClosestSymbolDeclaration(iterSearch, projState, debugger.goIn())
 	if result.IsNone() {
-		return result
+		if lexicalVariable := s.lexicalLocalVariableDeclarationForBareIdentifier(
+			projState.GetDocument(docId.Get()),
+			searchParams.SymbolPosition(),
+			projState,
+			accessPath[0].Text(),
+		); lexicalVariable.IsSome() {
+			result.Set(lexicalVariable.Get())
+		} else {
+			return result
+		}
 	}
 
 	elm := result.Get()
@@ -183,6 +192,35 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 				} else {
 					fromDistinct = NonInlineDistinct
 					methodsReadable = false
+				}
+			}
+
+			definition, isDefinition := elm.(*symbols.Def)
+			if isDefinition && state.IsEnd() {
+				break
+			}
+			if isDefinition && !state.IsEnd() && methodsReadable && !membersReadable && fromDistinct != NonInlineDistinct {
+				// Type aliases can define receiver methods on the alias name even when
+				// their members come from the resolved target type. Try the alias
+				// namespace before unwrapping the definition for member/base-method lookup.
+				searchingSymbol := state.GetNextSymbol()
+				newIterSearch, methodResult := s.findMethod(
+					definition.GetName(),
+					searchingSymbol,
+					docId,
+					searchParams,
+					projState,
+					debugger,
+				)
+
+				if methodResult.IsSome() {
+					iterSearch = newIterSearch
+					elm = methodResult.Get()
+					symbolsHierarchy = append(symbolsHierarchy, elm)
+					state.Advance()
+
+					skip = true
+					break
 				}
 			}
 

@@ -733,6 +733,49 @@ func completionItemForScopedSymbol(s symbols.Indexable, symbolInPosition sourcec
 	return item
 }
 
+// appendMissingLexicalLocalPrefixSymbols adds textual locals recovered from the
+// current function without duplicating parser-backed symbols already in scope.
+//
+// This is intentionally a completion-list supplement rather than a replacement:
+// parser symbols still carry richer metadata when they exist, while lexical
+// symbols cover callback-style binders that are visible in source but not
+// represented as function variables.
+func appendMissingLexicalLocalPrefixSymbols(scopeSymbols []symbols.Indexable, lexicalLocals []*symbols.Variable) []symbols.Indexable {
+	if len(lexicalLocals) == 0 {
+		return scopeSymbols
+	}
+
+	seen := make(map[string]bool, len(scopeSymbols))
+	for _, symbol := range scopeSymbols {
+		seen[completionScopeSymbolKey(symbol)] = true
+	}
+
+	for _, local := range lexicalLocals {
+		key := completionScopeSymbolKey(local)
+		if seen[key] {
+			continue
+		}
+
+		scopeSymbols = append(scopeSymbols, local)
+		seen[key] = true
+	}
+
+	return scopeSymbols
+}
+
+func completionScopeSymbolKey(symbol symbols.Indexable) string {
+	idRange := symbol.GetIdRange()
+	return fmt.Sprintf(
+		"%s:%s:%d:%d:%d:%d",
+		symbol.GetName(),
+		symbol.GetDocumentURI(),
+		idRange.Start.Line,
+		idRange.Start.Character,
+		idRange.End.Line,
+		idRange.End.Character,
+	)
+}
+
 // scopedSymbolNeedsExplicitReplacement reports whether a plain in-scope symbol
 // needs the same explicit replacement metadata already used by methods and
 // module completions. Underscore-bearing variables are the practical Helix
@@ -769,6 +812,30 @@ func methodCompletionReplacementRange(symbolToSearch sourcecode.Word) protocol.R
 		uint32(separatorEnd.Line),
 		uint32(separatorEnd.Character),
 	)
+}
+
+// completionItemForAccessMember builds a field/member completion for receiver
+// access expressions, adding explicit filter and replacement metadata only when
+// the user has already typed a member prefix.
+//
+// Without a TextEdit, clients have to infer the current replacement span from
+// their own word-boundary rules. That is fragile after C3 access separators:
+// `self.i` should replace only `i`. Plain bare-dot completion keeps its
+// historical item shape because the cursor is already at the insertion point
+// and some existing clients/tests depend on that simpler response.
+func completionItemForAccessMember(s symbols.Indexable, symbolToSearch sourcecode.Word) protocol.CompletionItem {
+	item := completionItemForIndexable(s)
+	if symbolToSearch.IsSeparator() || symbolToSearch.Text() == "" {
+		return item
+	}
+
+	name := s.GetName()
+	item.FilterText = cast.ToPtr(name)
+	item.TextEdit = protocol.TextEdit{
+		NewText: name,
+		Range:   methodCompletionReplacementRange(symbolToSearch),
+	}
+	return item
 }
 
 // completionItemForMethod builds the shared LSP item shape for method
@@ -1105,6 +1172,122 @@ func syntheticBuiltinMethodsAlreadyIncluded(items []protocol.CompletionItem, par
 	return false
 }
 
+// preferredLexicalReceiverIndexableForCompletion returns a lexical receiver
+// only when parser-backed access completion resolved a parent that disagrees
+// with the nearest textual receiver declaration.
+//
+// In incomplete callback-style code, tree-sitter can keep an earlier sibling
+// scope alive and bind `descriptor.i` to an older `PoolDescriptor descriptor`
+// even though a closer `SystemDescriptor descriptor` callback parameter is
+// visible in the current text. Bare-dot completion already avoids that via
+// lexical recovery; this helper applies the same correction to typed member
+// prefixes without disturbing cases where parser lookup and lexical lookup
+// agree, including alias/generic paths that collect extra method candidates.
+func (s *Search) preferredLexicalReceiverIndexableForCompletion(
+	doc *document.Document,
+	position symbols.Position,
+	state *l.ProjectState,
+	symbolInPosition sourcecode.Word,
+	current option.Option[symbols.Indexable],
+) option.Option[symbols.Indexable] {
+	receiverBeforeSymbol := previousAccessPath(symbolInPosition)
+	if receiverBeforeSymbol.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+
+	receiverType := lexicalReceiverTypeForBareAccess(doc, position, receiverBeforeSymbol.Get().Text())
+	if receiverType.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+	if lexicalReceiverDeclarationCarriesResolutionState(receiverType.Get(), doc.URI, position, state) {
+		return option.None[symbols.Indexable]()
+	}
+
+	if current.IsSome() && completionParentMatchesLexicalReceiverType(current.Get(), receiverType.Get(), doc.URI, position, state) {
+		return option.None[symbols.Indexable]()
+	}
+
+	lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, position, state, symbolInPosition)
+	if lexicalReceiver.IsNone() {
+		return option.None[symbols.Indexable]()
+	}
+	if current.IsSome() && isInspectable(current.Get()) && !isInspectable(lexicalReceiver.Get()) {
+		return option.None[symbols.Indexable]()
+	}
+
+	if current.IsSome() && completionParentsSameDeclaration(current.Get(), lexicalReceiver.Get()) {
+		return option.None[symbols.Indexable]()
+	}
+
+	return lexicalReceiver
+}
+
+// lexicalReceiverDeclarationCarriesResolutionState reports whether the textual
+// receiver type is an alias or distinct declaration whose completion behavior
+// depends on the parser-backed resolution path.
+func lexicalReceiverDeclarationCarriesResolutionState(
+	typeName string,
+	docId string,
+	position symbols.Position,
+	state *l.ProjectState,
+) bool {
+	for _, candidate := range lexicalReceiverTypeCandidates(typeName, docId, position, state) {
+		for _, match := range state.SearchByFQN(candidate) {
+			switch match.(type) {
+			case *symbols.Def, *symbols.Distinct:
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// completionParentMatchesLexicalReceiverType reports whether the parser-backed
+// parent already corresponds to the receiver type found in the current text.
+func completionParentMatchesLexicalReceiverType(
+	parent symbols.Indexable,
+	typeExpr string,
+	docId string,
+	position symbols.Position,
+	state *l.ProjectState,
+) bool {
+	typeName, ok := firstTypeName(typeExpr)
+	if !ok {
+		return false
+	}
+
+	if parent.GetName() == typeName {
+		return true
+	}
+
+	for _, candidate := range lexicalReceiverTypeCandidates(typeExpr, docId, position, state) {
+		if parent.GetFQN() == candidate || parent.GetName() == candidate || parent.GetName() == lastModulePathSegment(candidate) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func completionParentsSameDeclaration(left symbols.Indexable, right symbols.Indexable) bool {
+	if left.GetFQN() != "" && right.GetFQN() != "" {
+		return left.GetFQN() == right.GetFQN()
+	}
+
+	return left.GetName() == right.GetName() &&
+		left.GetModuleString() == right.GetModuleString() &&
+		left.GetKind() == right.GetKind()
+}
+
+func lastModulePathSegment(path string) string {
+	if separator := strings.LastIndex(path, "::"); separator != -1 {
+		return path[separator+2:]
+	}
+
+	return path
+}
+
 // buildLexicalBareDotCompletionItems returns member/method completions for a
 // receiver recovered from raw text when the parser collapses an incomplete
 // `receiver.` expression.
@@ -1130,12 +1313,12 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	case *symbols.Def:
 		if indexableHasBuiltinLen(typedParent) {
 			member := syntheticLenMember(typedParent.GetModuleString(), doc.URI)
-			items = append(items, completionItemForIndexable(&member))
+			items = append(items, completionItemForAccessMember(&member, symbolInPosition))
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	case *symbols.Interface:
 		for _, child := range typedParent.Children() {
-			items = append(items, completionItemForIndexable(child))
+			items = append(items, completionItemForAccessMember(child, symbolInPosition))
 		}
 	case *symbols.Struct:
 		hasLenMember := false
@@ -1143,27 +1326,27 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 			if member.GetName() == "len" {
 				hasLenMember = true
 			}
-			items = append(items, completionItemForIndexable(member))
+			items = append(items, completionItemForAccessMember(member, symbolInPosition))
 		}
 		if !hasLenMember && indexableHasBuiltinLen(typedParent) {
 			member := syntheticLenMember(typedParent.GetModuleString(), doc.URI)
-			items = append(items, completionItemForIndexable(&member))
+			items = append(items, completionItemForAccessMember(&member, symbolInPosition))
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	case *symbols.Bitstruct:
 		for _, member := range typedParent.Members() {
-			items = append(items, completionItemForIndexable(member))
+			items = append(items, completionItemForAccessMember(member, symbolInPosition))
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	case *symbols.Enum:
 		for _, constant := range typedParent.GetEnumerators() {
-			items = append(items, completionItemForIndexable(constant))
+			items = append(items, completionItemForAccessMember(constant, symbolInPosition))
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	default:
 		if indexableHasBuiltinLen(parentType) {
 			member := syntheticLenMember(parentType.GetModuleString(), doc.URI)
-			items = append(items, completionItemForIndexable(&member))
+			items = append(items, completionItemForAccessMember(&member, symbolInPosition))
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	}
@@ -1498,6 +1681,16 @@ func (s *Search) BuildCompletionList(
 			}
 		}
 
+		if receiverBeforeSymbol.IsSome() && !receiverIsSelf {
+			if lexicalReceiver := s.preferredLexicalReceiverIndexableForCompletion(doc, ctx.Position, state, symbolInPosition, prevIndexableOption); lexicalReceiver.IsSome() {
+				prevIndexableOption = lexicalReceiver
+				methodLookup = newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
+				membersReadable = false
+				fromDistinct = NotFromDistinct
+				initialItems = []protocol.CompletionItem{}
+			}
+		}
+
 		items = append(items, initialItems...)
 
 		if prevIndexableOption.IsNone() && receiverBeforeSymbol.IsSome() && (!bareDotCompletion || ctx.CompletionTrigger == ".") {
@@ -1528,7 +1721,7 @@ func (s *Search) BuildCompletionList(
 			if indexableHasBuiltinLen(prevIndexable) {
 				member := syntheticLenMember(prevIndexable.GetModuleString(), doc.URI)
 				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
-					items = append(items, completionItemForIndexable(&member))
+					items = append(items, completionItemForAccessMember(&member, symbolInPosition))
 				}
 			}
 			if methodsReadable {
@@ -1538,7 +1731,7 @@ func (s *Search) BuildCompletionList(
 		case *symbols.Interface:
 			for _, child := range prevIndexable.Children() {
 				if !filterMembers || strings.HasPrefix(child.GetName(), symbolInPosition.Text()) {
-					items = append(items, completionItemForIndexable(child))
+					items = append(items, completionItemForAccessMember(child, symbolInPosition))
 				}
 			}
 
@@ -1557,13 +1750,13 @@ func (s *Search) BuildCompletionList(
 					hasLenMember = true
 				}
 				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
-					items = append(items, completionItemForIndexable(member))
+					items = append(items, completionItemForAccessMember(member, symbolInPosition))
 				}
 			}
 			if !hasLenMember && indexableHasBuiltinLen(strukt) {
 				member := syntheticLenMember(strukt.GetModuleString(), doc.URI)
 				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
-					items = append(items, completionItemForIndexable(&member))
+					items = append(items, completionItemForAccessMember(&member, symbolInPosition))
 				}
 			}
 
@@ -1578,7 +1771,7 @@ func (s *Search) BuildCompletionList(
 
 			for _, member := range bitstruct.Members() {
 				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
-					items = append(items, completionItemForIndexable(member))
+					items = append(items, completionItemForAccessMember(member, symbolInPosition))
 				}
 			}
 
@@ -1592,15 +1785,7 @@ func (s *Search) BuildCompletionList(
 			// Associated values are always available regardless of distinct status.
 			for _, assoc := range enumerator.AssociatedValues {
 				if !filterMembers || strings.HasPrefix(assoc.GetName(), symbolInPosition.Text()) {
-					items = append(items, protocol.CompletionItem{
-						Label: assoc.GetName(),
-						Kind:  &assoc.Kind,
-
-						// No documentation for associated values at this time
-						Documentation: nil,
-
-						Detail: GetCompletionDetail(&assoc),
-					})
+					items = append(items, completionItemForAccessMember(&assoc, symbolInPosition))
 				}
 			}
 
@@ -1623,7 +1808,7 @@ func (s *Search) BuildCompletionList(
 			if membersReadable && fromDistinct == NotFromDistinct {
 				for _, constant := range constDef.GetConstants() {
 					if !filterMembers || strings.HasPrefix(constant.GetName(), symbolInPosition.Text()) {
-						items = append(items, completionItemForIndexable(constant))
+						items = append(items, completionItemForAccessMember(constant, symbolInPosition))
 					}
 				}
 			}
@@ -1638,15 +1823,7 @@ func (s *Search) BuildCompletionList(
 			if membersReadable && fromDistinct == NotFromDistinct {
 				for _, enumerator := range enum.GetEnumerators() {
 					if !filterMembers || strings.HasPrefix(enumerator.GetName(), symbolInPosition.Text()) {
-						items = append(items, protocol.CompletionItem{
-							Label: enumerator.GetName(),
-							Kind:  &enumerator.Kind,
-
-							// No documentation for enumerators at this time
-							Documentation: nil,
-
-							Detail: GetCompletionDetail(enumerator),
-						})
+						items = append(items, completionItemForAccessMember(enumerator, symbolInPosition))
 					}
 				}
 			} else if !membersReadable {
@@ -1654,15 +1831,7 @@ func (s *Search) BuildCompletionList(
 				// Always valid for distincts, so we don't check this here.
 				for _, assoc := range enum.GetAssociatedValues() {
 					if !filterMembers || strings.HasPrefix(assoc.GetName(), symbolInPosition.Text()) {
-						items = append(items, protocol.CompletionItem{
-							Label: assoc.GetName(),
-							Kind:  &assoc.Kind,
-
-							// No documentation for associated values at this time
-							Documentation: nil,
-
-							Detail: GetCompletionDetail(&assoc),
-						})
+						items = append(items, completionItemForAccessMember(&assoc, symbolInPosition))
 					}
 				}
 			}
@@ -1680,15 +1849,7 @@ func (s *Search) BuildCompletionList(
 			if membersReadable && fromDistinct == NotFromDistinct {
 				for _, constant := range fault.GetConstants() {
 					if !filterMembers || strings.HasPrefix(constant.GetName(), symbolInPosition.Text()) {
-						items = append(items, protocol.CompletionItem{
-							Label: constant.GetName(),
-							Kind:  &constant.Kind,
-
-							// No documentation for fault constants at this time
-							Documentation: nil,
-
-							Detail: GetCompletionDetail(constant),
-						})
+						items = append(items, completionItemForAccessMember(constant, symbolInPosition))
 					}
 				}
 			}
@@ -1717,6 +1878,12 @@ func (s *Search) BuildCompletionList(
 		}
 		// Search symbols loadable in module located in position
 		scopeSymbols := s.findSymbolsInScope(params, completionState)
+		if moduleCompletionContext.modulePath.IsNone() {
+			scopeSymbols = appendMissingLexicalLocalPrefixSymbols(
+				scopeSymbols,
+				s.lexicalLocalVariableDeclarationsForPrefix(doc, ctx.Position, state, symbolInPosition.Text()),
+			)
+		}
 		currentModule := currentModuleAtPosition(doc.URI, ctx.Position, completionState)
 		seenModuleCompletionLabels := make(map[string]bool)
 
@@ -1805,22 +1972,45 @@ func (s *Search) retryWithPlaceholder(
 	cursorPos symbols.Position,
 	state *l.ProjectState,
 ) (*document.Document, sourcecode.Word, *l.ProjectState) {
+	placeholderDoc, placeholderPos, speculativeState := s.retryWithRecoveredStatement(doc, cursorPos, state)
+	if placeholderDoc == nil || speculativeState == nil {
+		return nil, sourcecode.Word{}, nil
+	}
+
+	placeholderSymbol := placeholderDoc.SourceCode.SymbolInPosition(
+		placeholderPos,
+		speculativeState.GetUnitModulesByDoc(doc.URI),
+	)
+
+	return placeholderDoc, placeholderSymbol, speculativeState
+}
+
+// retryWithRecoveredStatement repairs incomplete member/module separators in
+// the current callable and then terminates the current physical statement when
+// that line is recoverable. The combined recovery is used by completion,
+// definition, and hover because all three can lose local declarations when the
+// same unfinished expression breaks the parse.
+func (s *Search) retryWithRecoveredStatement(
+	doc *document.Document,
+	cursorPos symbols.Position,
+	state *l.ProjectState,
+) (*document.Document, symbols.Position, *l.ProjectState) {
 	source := doc.SourceCode.Text
 	cursorOffset := cursorPos.IndexIn(source)
 	if cursorOffset < 0 || cursorOffset > len(source) {
-		return nil, sourcecode.Word{}, nil
+		return nil, symbols.Position{}, nil
 	}
 
 	if functionRange, ok := containingFunctionRange(doc, doc.URI, cursorPos, state); ok {
 		if modified, newCursorOffset, ok := patchBrokenSeparatorsInRange(source, functionRange, cursorOffset); ok {
-			if placeholderDoc, placeholderSymbol, speculativeState := s.speculativePlaceholder(doc.URI, modified, newCursorOffset, state); placeholderDoc != nil && placeholderSymbol.HasAccessPath() {
-				return placeholderDoc, placeholderSymbol, speculativeState
+			if placeholderDoc, placeholderPos, speculativeState := s.speculativeRecoveredDocument(doc.URI, modified, newCursorOffset, state); placeholderDoc != nil {
+				return placeholderDoc, placeholderPos, speculativeState
 			}
 		}
 	}
 
 	modified, newCursorOffset := patchBrokenSeparators(source, cursorOffset)
-	return s.speculativePlaceholder(doc.URI, modified, newCursorOffset, state)
+	return s.speculativeRecoveredDocument(doc.URI, modified, newCursorOffset, state)
 }
 
 // retryWithCompletedStatement builds a speculative parse with the current
@@ -2077,17 +2267,40 @@ func (s *Search) speculativePlaceholder(
 	newCursorOffset int,
 	state *l.ProjectState,
 ) (*document.Document, sourcecode.Word, *l.ProjectState) {
-	placeholderDoc := document.NewDocument(docURI, modified)
-	parser := p.NewParser(s.logger)
-	speculativeState := state.BuildSpeculativeDocumentState(&placeholderDoc, &parser)
+	placeholderDoc, newCursorPos, speculativeState := s.speculativeRecoveredDocument(docURI, modified, newCursorOffset, state)
+	if placeholderDoc == nil || speculativeState == nil {
+		return nil, sourcecode.Word{}, nil
+	}
 
-	newCursorPos := placeholderDoc.SourceCode.OffsetToPosition(newCursorOffset)
 	placeholderSymbol := placeholderDoc.SourceCode.SymbolInPosition(
 		newCursorPos,
 		speculativeState.GetUnitModulesByDoc(docURI),
 	)
 
-	return &placeholderDoc, placeholderSymbol, speculativeState
+	return placeholderDoc, placeholderSymbol, speculativeState
+}
+
+// speculativeRecoveredDocument parses modified source into an isolated project
+// state after applying current-line statement recovery when it is safe. The
+// caller-provided cursor offset is preserved because all inserted text is after
+// or around incomplete separators, and the returned position is computed from
+// the final speculative document.
+func (s *Search) speculativeRecoveredDocument(
+	docURI string,
+	modified string,
+	newCursorOffset int,
+	state *l.ProjectState,
+) (*document.Document, symbols.Position, *l.ProjectState) {
+	if recovered, ok := patchIncompleteStatementAtCursor(modified, newCursorOffset); ok {
+		modified = recovered
+	}
+
+	placeholderDoc := document.NewDocument(docURI, modified)
+	parser := p.NewParser(s.logger)
+	speculativeState := state.BuildSpeculativeDocumentState(&placeholderDoc, &parser)
+
+	newCursorPos := placeholderDoc.SourceCode.OffsetToPosition(newCursorOffset)
+	return &placeholderDoc, newCursorPos, speculativeState
 }
 
 // patchIncompleteStatementAtCursor inserts the smallest likely statement suffix
@@ -2224,19 +2437,22 @@ func isRecoverableBareCompletionPrefix(beforeCursor string, afterCursor string) 
 	return true
 }
 
-// isRecoverableMemberCompletionPrefix reports whether the current line is a
-// simple unfinished member access such as `pool.i` or `any_pool.t`.
+// isRecoverableMemberCompletionPrefix reports whether the current line ends in
+// a simple unfinished member access such as `pool.i`, `any_pool.t`, or
+// `Type* value = self.items.g`.
 //
 // These lines are valid completion prefixes while the user is typing, but they
 // can keep the surrounding macro body from being indexed until a statement
-// terminator exists. The speculative completion parser can safely terminate
-// this narrow shape with a semicolon.
+// terminator exists. The speculative completion parser can safely terminate this
+// narrow shape with a semicolon. Only the trailing member expression is
+// classified so assignments, returns, and declarations are recoverable without
+// accepting unrelated punctuation earlier on the line.
 func isRecoverableMemberCompletionPrefix(beforeCursor string, afterCursor string) bool {
 	if strings.TrimSpace(afterCursor) != "" {
 		return false
 	}
 
-	prefix := strings.TrimSpace(beforeCursor)
+	prefix := trailingMemberCompletionPrefix(beforeCursor)
 	if prefix == "" || !strings.Contains(prefix, ".") {
 		return false
 	}
@@ -2244,9 +2460,48 @@ func isRecoverableMemberCompletionPrefix(beforeCursor string, afterCursor string
 		return false
 	}
 
-	for i := 0; i < len(prefix); i++ {
-		ch := prefix[i]
+	for _, segment := range strings.Split(prefix, ".") {
+		if !isRecoverableMemberCompletionSegment(segment) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// trailingMemberCompletionPrefix returns the simple member-access suffix ending
+// at the completion cursor. Earlier operators and declaration syntax are ignored
+// so `value = receiver.prefix` can be recovered just like `receiver.prefix`.
+func trailingMemberCompletionPrefix(beforeCursor string) string {
+	trimmed := strings.TrimRight(beforeCursor, " \t\r")
+	end := len(trimmed)
+	start := end
+	for start > 0 {
+		ch := trimmed[start-1]
 		if isIdentifierByte(ch) || ch == '.' || ch == '$' || ch == '#' || ch == '@' {
+			start--
+			continue
+		}
+		break
+	}
+
+	return trimmed[start:end]
+}
+
+// isRecoverableMemberCompletionSegment reports whether segment is an
+// identifier-like part of an unfinished access path. The first byte cannot be a
+// digit so numeric literals such as `3.14` do not masquerade as member access.
+func isRecoverableMemberCompletionSegment(segment string) bool {
+	if segment == "" {
+		return false
+	}
+
+	for i := 0; i < len(segment); i++ {
+		ch := segment[i]
+		if isIdentifierByte(ch) || ch == '$' || ch == '#' || ch == '@' {
+			if i == 0 && isDigitByte(ch) {
+				return false
+			}
 			continue
 		}
 		return false
@@ -2493,6 +2748,13 @@ func (s *Search) findParentTypeWithCompletions(
 				fromDistinct = NonInlineDistinct
 				methodsReadable = false
 			}
+		}
+
+		if definition, isDefinition := prevIndexable.(*symbols.Def); isDefinition && methodsReadable && !membersReadable && fromDistinct != NonInlineDistinct {
+			// Alias receiver methods live on the alias name, while fields and base
+			// methods live on the resolved target. Collect the alias namespace before
+			// unwrapping so completion can offer both surfaces when they are valid.
+			items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, definition, filterMembers, symbolInPosition)...)
 		}
 
 		if isDistinct || !isInspectable(prevIndexable) {

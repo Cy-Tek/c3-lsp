@@ -130,7 +130,7 @@ func optionalVariableIsUnwrappedInNode(node *sitter.Node, sourceCode []byte, var
 // unwraps inside its else body, and an escaping catch body unwraps after the if
 // statement.
 func ifStatementUnwrapsOptionalAtPosition(ifNode *sitter.Node, sourceCode []byte, variableName string, position symbols.Position) bool {
-	body := firstDirectChildByType(ifNode, "compound_stmt")
+	body := ifStatementBodyNode(ifNode)
 	if body == nil {
 		return false
 	}
@@ -157,12 +157,30 @@ func ifElseBodyRange(ifNode *sitter.Node) option.Option[symbols.Range] {
 		return option.None[symbols.Range]()
 	}
 
-	body := firstDirectChildByType(elsePart, "compound_stmt")
+	body := ifStatementBodyNode(elsePart)
 	if body == nil {
 		return option.None[symbols.Range]()
 	}
 
 	return option.Some(symbols.NewRangeFromTreeSitterPositions(body.StartPoint(), body.EndPoint()))
+}
+
+// ifStatementBodyNode returns either a braced body or the compact single
+// statement body used by C3 forms such as `if (catch value) return false;`.
+func ifStatementBodyNode(node *sitter.Node) *sitter.Node {
+	if body := firstDirectChildByType(node, "compound_stmt"); body != nil {
+		return body
+	}
+
+	for i := 0; i < int(node.ChildCount()); i++ {
+		child := node.Child(i)
+		switch child.Type() {
+		case "return_stmt", "break_stmt", "continue_stmt", "expr_stmt", "if_stmt", "while_stmt", "for_stmt":
+			return child
+		}
+	}
+
+	return nil
 }
 
 func ifConditionTryUnwrapsVariable(ifNode *sitter.Node, sourceCode []byte, variableName string) bool {

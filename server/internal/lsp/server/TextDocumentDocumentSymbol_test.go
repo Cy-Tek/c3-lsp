@@ -8,7 +8,6 @@ import (
 	"github.com/pherrymason/c3-lsp/pkg/option"
 	"github.com/pherrymason/c3-lsp/pkg/parser"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"github.com/tliron/commonlog"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
@@ -23,20 +22,21 @@ struct Window
 	int width;
 }
 
-fn void main()
+fn void main(int argc)
 {
 	int local_count = 1;
 }`)
 
 	documentSymbols := documentSymbolsForDocument(state, "app.c3")
 
-	require.Len(t, documentSymbols, 1)
-	module := documentSymbols[0]
-	assert.Equal(t, "app", module.Name)
-	assert.Equal(t, protocol.SymbolKindModule, module.Kind)
-	assert.Equal(t, []string{"version", "Window", "main"}, documentSymbolNames(module.Children))
-	assert.Equal(t, protocol.SymbolKindFunction, findDocumentSymbol(t, module.Children, "main").Kind)
-	assert.Contains(t, documentSymbolNames(findDocumentSymbol(t, module.Children, "Window").Children), "width")
+	assert.Equal(t, []string{"app", "version", "Window", "width", "main", "argc", "local_count"}, documentSymbolNames(documentSymbols))
+	assertSymbolContainer(t, documentSymbols, "app", protocol.SymbolKindModule, nil)
+	assertSymbolContainer(t, documentSymbols, "version", protocol.SymbolKindVariable, stringPtr("app"))
+	assertSymbolContainer(t, documentSymbols, "Window", protocol.SymbolKindStruct, stringPtr("app"))
+	assertSymbolContainer(t, documentSymbols, "width", protocol.SymbolKindField, stringPtr("Window"))
+	assertSymbolContainer(t, documentSymbols, "main", protocol.SymbolKindFunction, stringPtr("app"))
+	assertSymbolContainer(t, documentSymbols, "argc", protocol.SymbolKindVariable, stringPtr("main"))
+	assertSymbolContainer(t, documentSymbols, "local_count", protocol.SymbolKindVariable, stringPtr("main"))
 }
 
 func TestDocumentSymbolsForDocumentOrdersChildrenBySourcePositionAcrossSymbolKinds(t *testing.T) {
@@ -54,8 +54,39 @@ struct Window
 
 	documentSymbols := documentSymbolsForDocument(state, "app.c3")
 
-	require.Len(t, documentSymbols, 1)
-	assert.Equal(t, []string{"main", "Window"}, documentSymbolNames(documentSymbols[0].Children))
+	assert.Equal(t, []string{"app", "main", "Window", "width"}, documentSymbolNames(documentSymbols))
+}
+
+func TestDocumentSymbolsForDocumentAddsMethodContainers(t *testing.T) {
+	state := newSymbolTestState(t)
+	registerSymbolTestDoc(t, state, "app.c3", `module app;
+
+struct Registry
+{
+	int num_entities;
+}
+
+fn void Registry.init(&self, int allocator)
+{
+	int local_count = 1;
+}
+
+macro void Registry.remove_component(&self)
+{
+}
+
+macro void inspect_registry()
+{
+}`)
+
+	documentSymbols := documentSymbolsForDocument(state, "app.c3")
+
+	assertSymbolContainer(t, documentSymbols, "Registry.init", protocol.SymbolKindMethod, stringPtr("Registry"))
+	assertSymbolContainer(t, documentSymbols, "Registry.remove_component", protocol.SymbolKindMethod, stringPtr("Registry"))
+	assertSymbolContainer(t, documentSymbols, "inspect_registry", protocol.SymbolKindFunction, stringPtr("app"))
+	assertSymbolContainer(t, documentSymbols, "self", protocol.SymbolKindVariable, stringPtr("Registry.init"))
+	assertSymbolContainer(t, documentSymbols, "allocator", protocol.SymbolKindVariable, stringPtr("Registry.init"))
+	assertSymbolContainer(t, documentSymbols, "local_count", protocol.SymbolKindVariable, stringPtr("Registry.init"))
 }
 
 func TestDocumentSymbolsForDocumentReturnsEmptyForUnknownDocument(t *testing.T) {
@@ -76,27 +107,13 @@ func TestRegisteredHandlersAdvertiseSymbolProviders(t *testing.T) {
 }
 
 // documentSymbolNames extracts symbol names for order-sensitive assertions.
-func documentSymbolNames(symbols []protocol.DocumentSymbol) []string {
+func documentSymbolNames(symbols []protocol.SymbolInformation) []string {
 	names := make([]string, 0, len(symbols))
 	for _, symbol := range symbols {
 		names = append(names, symbol.Name)
 	}
 
 	return names
-}
-
-// findDocumentSymbol returns a named symbol from a sibling list.
-func findDocumentSymbol(t *testing.T, symbols []protocol.DocumentSymbol, name string) protocol.DocumentSymbol {
-	t.Helper()
-
-	for _, symbol := range symbols {
-		if symbol.Name == name {
-			return symbol
-		}
-	}
-
-	require.Failf(t, "missing document symbol", "expected %q in %#v", name, symbols)
-	return protocol.DocumentSymbol{}
 }
 
 // newSymbolTestState creates ProjectState without stdlib loading.

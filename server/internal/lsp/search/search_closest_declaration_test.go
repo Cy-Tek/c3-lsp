@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pherrymason/c3-lsp/internal/lsp/project_state"
+	"github.com/pherrymason/c3-lsp/internal/lsp/search_params"
 	"github.com/pherrymason/c3-lsp/pkg/document"
 	"github.com/pherrymason/c3-lsp/pkg/option"
 
@@ -165,6 +166,32 @@ func TestFindSymbolDeclarationInWorkspace_macroReturnChainMethod(t *testing.T) {
 	require.True(t, ok, "expected Pool.get_ref function, got %T", symbolOption.Get())
 	assert.Equal(t, "Pool.get_ref", function.GetName())
 	assert.Equal(t, findNthRange(source, "get_ref", 2), function.GetIdRange())
+}
+
+func TestFindSymbolDeclarationInWorkspace_aliasReceiverMethodOnResolvedAlias(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	source, position := registerIndexedSignatureFixture(&state, `module ge2d::ecs;
+import std::collections::bitset;
+
+const int MAX_COMPONENTS = 64;
+alias Signature = bitset::BitSet{MAX_COMPONENTS};
+
+fn bool Signature.contains_all(&self, Signature other) { return true; }
+
+fn void system_ready()
+{
+	Signature signature;
+	signature.contains_|||all(signature);
+}`)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("registry.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "alias receiver method should resolve through the alias namespace")
+	function, ok := symbolOption.Get().(*idx.Function)
+	require.True(t, ok, "expected Signature.contains_all function, got %T", symbolOption.Get())
+	assert.Equal(t, "Signature.contains_all", function.GetName())
+	assert.Equal(t, findNthRange(source, "contains_all", 1), function.GetIdRange())
 }
 
 func TestFindSymbolDeclarationInWorkspace_macroReturnInferenceBoundaries(t *testing.T) {
@@ -968,6 +995,119 @@ fn void? test()
 	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
 	assert.Equal(t, "optional_value", variable.GetName())
 	assert.Equal(t, "int", variable.GetType().String())
+}
+
+func TestFindSymbolDeclarationInWorkspace_optionalPointerInlineCatchNestedMemberPrefix(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	_, position := registerRegistryOptionalDescriptorFixture(&state, "\tdescriptor.free(self.allocator, desc|||riptor.)")
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("registry.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "descriptor should resolve inside incomplete nested member access")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "descriptor", variable.GetName())
+	assert.Equal(t, "SystemDescriptor*", variable.GetType().String())
+}
+
+func TestFindDeepFirst_prefersNearestContainingScopeWhenFunctionRangesOverlap(t *testing.T) {
+	module := idx.NewModule("app", "app.c3", idx.NewRange(0, 0, 0, 10), idx.NewRange(0, 0, 90, 1))
+	olderFunction := idx.NewFunction(
+		"old",
+		idx.NewTypeFromString("void", "app"),
+		nil,
+		"app",
+		"app.c3",
+		idx.NewRange(5, 8, 5, 11),
+		idx.NewRange(5, 0, 90, 1),
+	)
+	olderDescriptor := idx.NewVariable(
+		"descriptor",
+		idx.NewTypeFromString("PoolDescriptor*", "app"),
+		"app",
+		"app.c3",
+		idx.NewRange(10, 20, 10, 30),
+		idx.NewRange(10, 2, 10, 31),
+	)
+	olderFunction.AddVariable(&olderDescriptor)
+	module.AddFunction(&olderFunction)
+
+	nearestFunction := idx.NewFunction(
+		"current",
+		idx.NewTypeFromString("void", "app"),
+		nil,
+		"app",
+		"app.c3",
+		idx.NewRange(50, 8, 50, 15),
+		idx.NewRange(50, 0, 60, 1),
+	)
+	nearestDescriptor := idx.NewVariable(
+		"descriptor",
+		idx.NewTypeFromString("SystemDescriptor*", "app"),
+		"app",
+		"app.c3",
+		idx.NewRange(53, 20, 53, 30),
+		idx.NewRange(53, 2, 53, 31),
+	)
+	nearestFunction.AddVariable(&nearestDescriptor)
+	module.AddFunction(&nearestFunction)
+
+	result, _ := findDeepFirst(
+		"descriptor",
+		idx.NewPosition(55, 40),
+		module,
+		0,
+		true,
+		search_params.InScope,
+	)
+
+	require.NotNil(t, result)
+	variable, ok := result.(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", result)
+	assert.Equal(t, "SystemDescriptor*", variable.GetType().String())
+	assert.Equal(t, nearestDescriptor.GetIdRange(), variable.GetIdRange())
+}
+
+func TestFindSymbolDeclarationInWorkspace_prefersLexicalLocalWhenCurrentFunctionIsLost(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	registrySource, position := registerRegistryOptionalDescriptorFixture(&state, "\tdescriptor.free(self.allocator, desc|||riptor.)")
+	unitModules := state.state.GetUnitModulesByDoc("registry.c3")
+	require.NotNil(t, unitModules)
+	module := unitModules.Get("ge2d::ecs")
+	require.NotNil(t, module)
+
+	overWideFunction := idx.NewFunction(
+		"Registry.free",
+		idx.NewTypeFromString("void", "ge2d::ecs"),
+		nil,
+		"ge2d::ecs",
+		"registry.c3",
+		findRange(registrySource, "free"),
+		idx.NewRange(0, 0, position.Line+10, 1),
+	)
+	olderDescriptor := idx.NewVariable(
+		"descriptor",
+		idx.NewTypeFromString("PoolDescriptor*", "ge2d::ecs"),
+		"ge2d::ecs",
+		"registry.c3",
+		findRange(registrySource, "descriptor"),
+		findRange(registrySource, "descriptor"),
+	)
+	overWideFunction.AddVariable(&olderDescriptor)
+
+	module.ChildrenFunctions = []*idx.Function{&overWideFunction}
+	module.NestedScopes_ = []idx.Indexable{&overWideFunction}
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("registry.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "descriptor should resolve from the textual current function")
+	variable, ok := symbolOption.Get().(*idx.Variable)
+	require.True(t, ok, "expected variable, got %T", symbolOption.Get())
+	assert.Equal(t, "descriptor", variable.GetName())
+	assert.Equal(t, "SystemDescriptor*", variable.GetType().String())
+	assert.Equal(t, findRangeAfter(registrySource, "descriptor", "SystemDescriptor*?"), variable.GetIdRange())
 }
 
 func TestFindSymbolDeclarationInWorkspace_optional_catch_without_escape_keeps_original_optional_after_if(t *testing.T) {
