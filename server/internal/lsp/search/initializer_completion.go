@@ -208,6 +208,17 @@ func (s *Search) inferInitializerType(
 	openBraceOffset int,
 	state *l.ProjectState,
 ) (initializerTypeContext, bool) {
+	// An explicit cast in front of the literal, `(Type) { .field }`, is the
+	// strongest signal and is the only type source when the literal is passed to
+	// an untyped macro parameter such as `entity.addComponent((Transform){...})`.
+	if typeName, ok := inferInitializerTypeFromCast(doc.SourceCode.Text, openBraceOffset); ok {
+		return initializerTypeContext{
+			typeName:   typeName,
+			typeModule: option.None[string](),
+			position:   cursorPosition,
+		}, true
+	}
+
 	if typeName, ok := inferInitializerTypeFromAssignment(doc.SourceCode.Text, openBraceOffset); ok {
 		return initializerTypeContext{
 			typeName:   typeName,
@@ -225,6 +236,46 @@ func (s *Search) inferInitializerType(
 	}
 
 	return initializerTypeContext{}, false
+}
+
+// inferInitializerTypeFromCast extracts the target type of a compound literal
+// that is preceded by an explicit C3 type cast, such as
+// `(TransformComponent) { .position = ... }`. This is the canonical way to assert
+// an aggregate literal's type when neither a declaration nor a typed parameter is
+// available, e.g. the argument to an untyped macro parameter. A non-type inner
+// expression is harmless: findAggregateType simply fails to resolve it and
+// completion falls through to the other inference strategies.
+func inferInitializerTypeFromCast(source string, openBraceOffset int) (string, bool) {
+	closeParen := skipSpaceBackward(source, openBraceOffset-1)
+	if closeParen < 0 || source[closeParen] != ')' {
+		return "", false
+	}
+
+	depth := 0
+	openParen := -1
+	for i := closeParen; i >= 0; i-- {
+		if source[i] == ')' {
+			depth++
+		} else if source[i] == '(' {
+			depth--
+			if depth == 0 {
+				openParen = i
+				break
+			}
+		}
+	}
+	if openParen < 0 {
+		return "", false
+	}
+
+	inner := strings.TrimSpace(source[openParen+1 : closeParen])
+	// A cast wraps a single type expression. A comma means an argument list, not a
+	// cast, so this is not a `(Type){...}` literal.
+	if inner == "" || strings.Contains(inner, ",") {
+		return "", false
+	}
+
+	return firstTypeName(inner)
 }
 
 // inferInitializerTypeFromAssignment extracts the declared left-hand type from
