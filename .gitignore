@@ -15,3 +15,7 @@ client/zed/grammars/
 client/zed/target/
 dist/
 docs/help
+
+# Python bytecode caches from scripts/
+__pycache__/
+*.pyc
