@@ -43,7 +43,7 @@ func isCompletingAModulePath(doc *document.Document, cursorPosition symbols.Posi
 	for i := index; i >= 0; i-- {
 		r := rune(doc.SourceCode.Text[i])
 		//fmt.Printf("%c\n", r)
-		if utils.IsAZ09_(r) || r == '.' || r == ':' {
+		if isModulePathCompletionRune(r) {
 			startIndex = i
 		} else {
 			break
@@ -92,7 +92,7 @@ func existingModuleSeparatorCompletionSentence(source string, cursorPosition sym
 	start := separatorStart
 	for start > 0 {
 		r := rune(source[start-1])
-		if utils.IsAZ09_(r) || r == ':' {
+		if isModulePathPrefixRune(r) {
 			start--
 			continue
 		}
@@ -117,13 +117,28 @@ func isModulePathCompletionSentence(sentence string) bool {
 	}
 
 	for _, r := range sentence {
-		if utils.IsAZ09_(r) || r == '.' || r == ':' {
+		if isModulePathCompletionRune(r) {
 			continue
 		}
 		return false
 	}
 
 	return true
+}
+
+// isModulePathCompletionRune reports whether r can appear in a token-like
+// completion sentence that may contain a module path or compile-time type value.
+func isModulePathCompletionRune(r rune) bool {
+	return isModulePathPrefixRune(r) || r == '.'
+}
+
+// isModulePathPrefixRune reports whether r can appear before or inside a
+// `::`-scoped completion prefix.
+//
+// C3 macro type values can be named with `$`, as in `$Type::`, so the scanner
+// must preserve that marker when it builds the reflection lookup text.
+func isModulePathPrefixRune(r rune) bool {
+	return utils.IsAZ09_(r) || r == ':' || r == '$'
 }
 
 // previousAccessPath returns the receiver token immediately before word when
@@ -155,6 +170,14 @@ func parentCompletionSearchParams(doc *document.Document, docParsedModules symbo
 			WithAccessPath(accessPath[:len(accessPath)-1]).
 			Build()
 		return sp.BuildSearchByResolvedWord(doc, docParsedModules, parentWord, word.TextRange().End)
+	}
+
+	// A receiver carrying call-site generic arguments, such as
+	// `getSystem{RenderSystem}(r)`, must be searched through the already-scanned
+	// word: re-scanning from the receiver's cursor position cannot see the
+	// `{...}` arguments, which sit to the right of that position.
+	if len(receiver.GenericArguments()) > 0 {
+		return sp.BuildSearchByResolvedWord(doc, docParsedModules, receiver, word.TextRange().End)
 	}
 
 	return sp.BuildSearchBySymbolUnderCursor(doc, docParsedModules, receiver.TextRange().End.RewindCharacter())
@@ -189,6 +212,11 @@ func importCompletionContextAtCursor(doc *document.Document, cursorPosition symb
 	}
 
 	lineStartIndex := strings.LastIndex(doc.SourceCode.Text[:cursorIndex], "\n") + 1
+	lineEndOffset := strings.Index(doc.SourceCode.Text[cursorIndex:], "\n")
+	lineEndIndex := len(doc.SourceCode.Text)
+	if lineEndOffset >= 0 {
+		lineEndIndex = cursorIndex + lineEndOffset
+	}
 	linePrefix := doc.SourceCode.Text[lineStartIndex:cursorIndex]
 	trimmedPrefix := strings.TrimLeft(linePrefix, " \t")
 	leadingIndent := len(linePrefix) - len(trimmedPrefix)
@@ -216,16 +244,37 @@ func importCompletionContextAtCursor(doc *document.Document, cursorPosition symb
 	}
 
 	targetStartCharacter := uint(leadingIndent + targetStartInTrimmed)
+	editStartCharacter := targetStartCharacter
+	editEndCharacter := uint(cursorPosition.Character)
+	targetSuffix := importTargetSuffix(doc.SourceCode.Text[cursorIndex:lineEndIndex])
+	editEndCharacter += uint(len(targetSuffix))
+	if moduleContext := modulePathCompletionContextFromSentence(target); moduleContext.modulePath.IsSome() {
+		segmentStartInTarget := strings.LastIndex(target, "::") + len("::")
+		editStartCharacter = targetStartCharacter + uint(segmentStartInTarget)
+		editEndCharacter = editStartCharacter + uint(len(moduleContext.prefix)+len(targetSuffix))
+	}
+
 	return importCompletionContext{
 		isImport: true,
 		target:   target,
 		editRange: protocol_utils.NewLSPRange(
 			uint32(cursorPosition.Line),
-			uint32(targetStartCharacter),
+			uint32(editStartCharacter),
 			uint32(cursorPosition.Line),
-			uint32(cursorPosition.Character),
+			uint32(editEndCharacter),
 		),
 	}
+}
+
+func importTargetSuffix(lineSuffix string) string {
+	for index, r := range lineSuffix {
+		if utils.IsAZ09_(r) || r == ':' {
+			continue
+		}
+		return lineSuffix[:index]
+	}
+
+	return lineSuffix
 }
 
 // isImportCompletionTargetPrefix reports whether target is still the module path
@@ -716,6 +765,13 @@ func buildExpectedEnumArgumentCompletionItems(
 	return items
 }
 
+// completionPrefixStartsWithMacroMarker reports whether the current completion
+// token is aiming at a macro-local symbol rather than an enum constant.
+func completionPrefixStartsWithMacroMarker(symbolInPosition sourcecode.Word) bool {
+	text := symbolInPosition.Text()
+	return text != "" && isMacroMarkerByte(text[0])
+}
+
 // completionItemForScopedSymbol builds an ordinary in-scope completion item.
 // When a prefix is already typed, the explicit edit/filter metadata keeps
 // clients with different word-boundary rules, including Helix, aligned with the
@@ -843,11 +899,20 @@ func completionItemForAccessMember(s symbols.Indexable, symbolToSearch sourcecod
 func completionItemForMethod(fn *symbols.Function, replacementRange protocol.Range) protocol.CompletionItem {
 	item := completionItemForIndexable(fn)
 	item.FilterText = cast.ToPtr(fn.GetMethodName())
+	if nativeCollectionReceiverIdentifier(fn.GetTypeIdentifier()) {
+		item.SortText = cast.ToPtr("0:" + fn.GetMethodName())
+	}
 	item.TextEdit = protocol.TextEdit{
 		NewText: fn.GetMethodName(),
 		Range:   replacementRange,
 	}
 	return item
+}
+
+// nativeCollectionReceiverIdentifier reports whether receiver is a native vector
+// or collection method receiver spelling such as `double[<*>]` or `double[<3>]`.
+func nativeCollectionReceiverIdentifier(receiver string) bool {
+	return strings.Contains(receiver, "[<") && strings.Contains(receiver, ">]")
 }
 
 // completionItemForLanguageToken creates a keyword completion item and, for C3
@@ -1126,7 +1191,10 @@ func methodReceiverQueryNames(parentType symbols.Indexable) []string {
 	if fqn := parentType.GetFQN(); fqn != "" && fqn != parentType.GetName() {
 		names = append(names, fqn)
 	}
-	return names
+	if def, ok := parentType.(*symbols.Def); ok && def.ResolvesToType() {
+		names = append(names, nativeCollectionReceiverQueryNames(*def.ResolvedType())...)
+	}
+	return slices.Compact(names)
 }
 
 // methodReceiverMatchesType reports whether fn is an extension method for
@@ -1139,10 +1207,23 @@ func methodReceiverQueryNames(parentType symbols.Indexable) []string {
 // receiver's declaration module.
 func methodReceiverMatchesType(fn *symbols.Function, parentType symbols.Indexable) bool {
 	typeIdentifier := fn.GetTypeIdentifier()
-	if typeIdentifier != parentType.GetName() && typeIdentifier != parentType.GetFQN() {
-		return false
+	if typeIdentifier == parentType.GetName() || typeIdentifier == parentType.GetFQN() {
+		return methodReceiverModuleMatchesType(fn, parentType)
 	}
 
+	if def, ok := parentType.(*symbols.Def); ok && def.ResolvesToType() && nativeCollectionReceiverMatches(typeIdentifier, *def.ResolvedType()) {
+		return true
+	}
+
+	return false
+}
+
+// methodReceiverModuleMatchesType reports whether a receiver method declared on
+// the same logical type name belongs to a module family allowed to extend that
+// type. Built-in native collection receivers are handled before this check
+// because their declaration modules, such as `std::math`, are governed by normal
+// visibility/import checks in the caller.
+func methodReceiverModuleMatchesType(fn *symbols.Function, parentType symbols.Indexable) bool {
 	parentModule := parentType.GetModule()
 	if parentModule.IsEmpty() {
 		return true
@@ -1150,6 +1231,37 @@ func methodReceiverMatchesType(fn *symbols.Function, parentType symbols.Indexabl
 
 	functionModule := symbols.NewModulePathFromString(fn.GetModuleString())
 	return functionModule.IsImplicitlyImported(parentModule)
+}
+
+// nativeCollectionReceiverQueryNames returns the receiver spellings used by C3
+// stdlib methods for native collection/vector values. A fixed vector such as
+// `double[<3>]` should see both exact-size methods and wildcard declarations
+// such as `double[<*>].normalize`.
+func nativeCollectionReceiverQueryNames(valueType symbols.Type) []string {
+	if !valueType.IsCollection() || valueType.IsPointer() {
+		return nil
+	}
+
+	names := []string{}
+	collectionSize := valueType.GetCollectionSize()
+	if collectionSize.IsSome() {
+		names = append(names, fmt.Sprintf("%s[<%d>]", valueType.GetName(), collectionSize.Get()))
+	}
+	names = append(names, fmt.Sprintf("%s[<*>]", valueType.GetName()))
+	return names
+}
+
+// nativeCollectionReceiverMatches reports whether a parsed method receiver such
+// as `double[<*>]` can be invoked on valueType. The parser stores native vector
+// value types as a base scalar plus collection shape, while receiver-method
+// declarations keep the source spelling as their type identifier.
+func nativeCollectionReceiverMatches(typeIdentifier string, valueType symbols.Type) bool {
+	for _, receiver := range nativeCollectionReceiverQueryNames(valueType) {
+		if typeIdentifier == receiver {
+			return true
+		}
+	}
+	return false
 }
 
 // syntheticBuiltinMethodsAlreadyIncluded reports whether receiver methods for a
@@ -1312,8 +1424,9 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 	switch typedParent := parentType.(type) {
 	case *symbols.Def:
 		if indexableHasBuiltinLen(typedParent) {
-			member := syntheticLenMember(typedParent.GetModuleString(), doc.URI)
-			items = append(items, completionItemForAccessMember(&member, symbolInPosition))
+			for _, member := range syntheticMembersForIndexable(typedParent, doc.URI) {
+				items = append(items, completionItemForAccessMember(member, symbolInPosition))
+			}
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	case *symbols.Interface:
@@ -1339,6 +1452,14 @@ func (s *Search) buildLexicalBareDotCompletionItems(
 		}
 		items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, parentType, false, symbolInPosition)...)
 	case *symbols.Enum:
+		// Lexical bare-dot recovery starts from a recovered receiver value, not
+		// only the enum type namespace. Enum values expose associated values
+		// through dot access, while C3 still lets enum constants remain useful
+		// candidates at this cursor. Explicit type paths such as `Color.` still
+		// use the normal parser-backed path and suggest enumerators directly.
+		for _, assoc := range typedParent.GetAssociatedValues() {
+			items = append(items, completionItemForAccessMember(&assoc, symbolInPosition))
+		}
 		for _, constant := range typedParent.GetEnumerators() {
 			items = append(items, completionItemForAccessMember(constant, symbolInPosition))
 		}
@@ -1418,7 +1539,8 @@ func (s *Search) buildImportCompletionItems(
 			if module.GetModuleString() == moduleContext.modulePath.Get().GetName() {
 				continue
 			}
-			items = appendImportModuleCompletion(items, seenLabels, module, module.GetName(), importContext.target, importContext.editRange)
+			completionLabel := importModulePathSegmentCompletionLabel(module.GetName(), moduleContext.modulePath.Get().GetName())
+			items = appendImportModuleCompletion(items, seenLabels, module, completionLabel, moduleContext.prefix, importContext.editRange)
 		}
 
 		return items
@@ -1434,6 +1556,18 @@ func (s *Search) buildImportCompletionItems(
 	}
 
 	return items
+}
+
+func importModulePathSegmentCompletionLabel(moduleName string, parentModulePath string) string {
+	remainder := strings.TrimPrefix(moduleName, parentModulePath+"::")
+	if remainder == moduleName {
+		return moduleName
+	}
+	if separator := strings.Index(remainder, "::"); separator >= 0 {
+		return remainder[:separator]
+	}
+
+	return remainder
 }
 
 // appendImportModuleCompletion appends module when completionLabel matches the
@@ -1506,7 +1640,7 @@ func (s *Search) BuildCompletionList(
 		return initializerItems
 	}
 
-	if !symbolInPosition.HasAccessPath() {
+	if !symbolInPosition.HasAccessPath() && !completionPrefixStartsWithMacroMarker(symbolInPosition) {
 		if enum, ok := s.findExpectedEnumArgumentAtCursor(doc, ctx.Position, state); ok {
 			items = buildExpectedEnumArgumentCompletionItems(enum, symbolInPosition)
 			slices.SortFunc(items, func(a, b protocol.CompletionItem) int {
@@ -1560,6 +1694,22 @@ func (s *Search) BuildCompletionList(
 	}
 	if isCompletingModulePath {
 		moduleCompletionContext = modulePathCompletionContextFromSentence(possibleModulePath)
+		if reflectionItems := s.buildTypeReflectionCompletionItems(moduleCompletionContext, doc, ctx.Position, state); reflectionItems.IsSome() {
+			items = append(items, reflectionItems.Get()...)
+			slices.SortFunc(items, func(a, b protocol.CompletionItem) int {
+				return cmp.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
+			})
+			return items
+		}
+		if _, _, speculativeState := s.retryWithPlaceholder(doc, ctx.Position, state); speculativeState != nil {
+			if reflectionItems := s.buildTypeReflectionCompletionItems(moduleCompletionContext, doc, ctx.Position, speculativeState); reflectionItems.IsSome() {
+				items = append(items, reflectionItems.Get()...)
+				slices.SortFunc(items, func(a, b protocol.CompletionItem) int {
+					return cmp.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
+				})
+				return items
+			}
+		}
 	}
 
 	//isCompletingAChain, prevPosition := isCompletingAChain(doc, position)
@@ -1589,7 +1739,12 @@ func (s *Search) BuildCompletionList(
 		receiverBeforeSymbol := previousAccessPath(symbolInPosition)
 		receiverIsSelf := receiverBeforeSymbol.IsSome() && receiverBeforeSymbol.Get().Text() == "self"
 
-		if receiverIsSelf {
+		if reflectionReceiver := s.typeReflectionReceiverForCompletion(doc, ctx.Position, state, symbolInPosition); reflectionReceiver.IsSome() {
+			prevIndexableOption = reflectionReceiver
+			methodLookup = newMethodCompletionLookupContext(s, state, doc.URI, ctx.Position)
+		}
+
+		if prevIndexableOption.IsNone() && receiverIsSelf {
 			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
 				methodLookup = s.selfMethodCompletionLookupContext(doc, ctx.Position, state, lexicalReceiver.Get())
@@ -1696,6 +1851,9 @@ func (s *Search) BuildCompletionList(
 		if prevIndexableOption.IsNone() && receiverBeforeSymbol.IsSome() && (!bareDotCompletion || ctx.CompletionTrigger == ".") {
 			if lexicalReceiver := s.lexicalReceiverIndexableForAccess(doc, ctx.Position, state, symbolInPosition); lexicalReceiver.IsSome() {
 				prevIndexableOption = lexicalReceiver
+				membersReadable = false
+				fromDistinct = NotFromDistinct
+				initialItems = []protocol.CompletionItem{}
 				if receiverIsSelf {
 					methodLookup = s.selfMethodCompletionLookupContext(doc, ctx.Position, state, lexicalReceiver.Get())
 				}
@@ -1719,11 +1877,21 @@ func (s *Search) BuildCompletionList(
 			// offer its scoped receiver methods here instead of falling through to an
 			// empty member list.
 			if indexableHasBuiltinLen(prevIndexable) {
-				member := syntheticLenMember(prevIndexable.GetModuleString(), doc.URI)
-				if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
-					items = append(items, completionItemForAccessMember(&member, symbolInPosition))
+				for _, member := range syntheticMembersForIndexable(prevIndexable, doc.URI) {
+					if !filterMembers || strings.HasPrefix(member.GetName(), symbolInPosition.Text()) {
+						items = append(items, completionItemForAccessMember(member, symbolInPosition))
+					}
 				}
 			}
+			if methodsReadable {
+				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, prevIndexable, filterMembers, symbolInPosition)...)
+			}
+
+		case *symbols.Distinct:
+			// Lexical typed-prefix recovery can resolve directly to an opaque
+			// typedef/distinct such as DString. The normal parent-resolution loop
+			// contributes these receiver methods before unwrapping the distinct; do
+			// the same here when recovery enters the final completion switch directly.
 			if methodsReadable {
 				items = append(items, s.buildScopedMethodCompletionsWithContext(methodLookup, prevIndexable, filterMembers, symbolInPosition)...)
 			}
@@ -2304,9 +2472,9 @@ func (s *Search) speculativeRecoveredDocument(
 }
 
 // patchIncompleteStatementAtCursor inserts the smallest likely statement suffix
-// at the end of the cursor's physical line. It intentionally leaves all bytes
-// before and at the cursor unchanged, so completion token ranges continue to
-// refer to the user's real source text.
+// at the end of the cursor's physical line. Any parser-hostile completion token
+// bytes are replaced with same-width placeholders so completion token ranges
+// continue to refer to the user's real source text.
 func patchIncompleteStatementAtCursor(source string, cursorOffset int) (string, bool) {
 	if cursorOffset < 0 || cursorOffset > len(source) {
 		return "", false
@@ -2331,6 +2499,8 @@ func patchIncompleteStatementAtCursor(source string, cursorOffset int) (string, 
 	patchedLine := line
 	if isRecoverableBareCompletionPrefix(line[:cursorOffset-lineStart], line[cursorOffset-lineStart:]) {
 		patchedLine = parserSafeBareCompletionLine(line, cursorOffset-lineStart)
+	} else {
+		patchedLine = parserSafeCompletionTokenAtCursor(line, cursorOffset-lineStart)
 	}
 
 	return source[:lineStart] + patchedLine + suffix + source[lineEnd:], true
@@ -2546,6 +2716,66 @@ func parserSafeBareCompletionLine(line string, cursorColumn int) string {
 	return string(patched)
 }
 
+// parserSafeCompletionTokenAtCursor rewrites the identifier-like token touching
+// the cursor when it contains C3 macro marker bytes.
+//
+// A line such as `component_type_id($T)` is recoverable as a statement, but the
+// `$T` expression itself prevents speculative parsing from keeping the enclosing
+// macro body in scope. Replacing only that token with a same-width placeholder
+// preserves cursor offsets while allowing local macro arguments to be indexed.
+func parserSafeCompletionTokenAtCursor(line string, cursorColumn int) string {
+	if cursorColumn < 0 || cursorColumn > len(line) {
+		return line
+	}
+
+	tokenStart := cursorColumn
+	for tokenStart > 0 && isCompletionTokenByte(line[tokenStart-1]) {
+		tokenStart--
+	}
+
+	tokenEnd := cursorColumn
+	for tokenEnd < len(line) && isCompletionTokenByte(line[tokenEnd]) {
+		tokenEnd++
+	}
+
+	if tokenEnd <= tokenStart {
+		return line
+	}
+
+	hasMacroMarker := false
+	for i := tokenStart; i < tokenEnd; i++ {
+		if isMacroMarkerByte(line[i]) {
+			hasMacroMarker = true
+			break
+		}
+	}
+	if !hasMacroMarker {
+		return line
+	}
+
+	patched := []byte(line)
+	for i := tokenStart; i < tokenEnd; i++ {
+		ch := patched[i]
+		if isIdentifierByte(ch) && (i > tokenStart || !isDigitByte(ch)) {
+			continue
+		}
+		patched[i] = '_'
+	}
+
+	return string(patched)
+}
+
+// isCompletionTokenByte reports whether ch can appear in an unfinished
+// completion token for recovery purposes.
+func isCompletionTokenByte(ch byte) bool {
+	return isIdentifierByte(ch) || isMacroMarkerByte(ch)
+}
+
+// isMacroMarkerByte reports whether ch starts a C3 compile-time macro token.
+func isMacroMarkerByte(ch byte) bool {
+	return ch == '$' || ch == '#' || ch == '@'
+}
+
 // isDigitByte reports whether ch is an ASCII decimal digit.
 func isDigitByte(ch byte) bool {
 	return ch >= '0' && ch <= '9'
@@ -2759,7 +2989,7 @@ func (s *Search) findParentTypeWithCompletions(
 
 		if isDistinct || !isInspectable(prevIndexable) {
 			symbolsHierarchy = appendResolutionContext(symbolsHierarchy, prevIndexable)
-			prevIndexable = s.resolve(prevIndexable, searchParams.DocId().Get(), searchParams.ModuleInCursor(), state, symbolsHierarchy, debugger)
+			prevIndexable = s.resolve(prevIndexable, searchParams.DocId().Get(), searchParams.ModuleInCursor(), state, symbolsHierarchy, sourcecode.Word{}, debugger)
 			if prevIndexable == nil {
 				// No point in trying to complete methods / members when the resolved type is not
 				// inspectable and doesn't resolve to anything that is inspectable

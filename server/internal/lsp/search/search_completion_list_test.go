@@ -98,6 +98,29 @@ fn void ColorBuffer.draw_grid(&self, int size = 10)
 	assert.Equal(t, "ColorBuffer", result.Get())
 }
 
+func TestLexicalReceiverTypeForBareAccess_finds_custom_named_method_receiver(t *testing.T) {
+	// The receiver need not be named `self`; recovery must key off its position
+	// as the method's first parameter, not the literal name.
+	for _, receiver := range []string{"&g", "g"} {
+		source, position := parseBodyWithCursor(`module app;
+
+struct ColorBuffer {
+	int width;
+}
+
+fn void ColorBuffer.draw_grid(` + receiver + `, int size = 10)
+{
+	g.|||
+}`)
+		doc := document.NewDocument("app.c3", source)
+
+		result := lexicalReceiverTypeForBareAccess(&doc, position, "g")
+
+		require.True(t, result.IsSome(), "receiver %q not recovered", receiver)
+		assert.Equal(t, "ColorBuffer", result.Get())
+	}
+}
+
 func TestLexicalReceiverTypeForBareAccess_finds_function_parameter_receiver(t *testing.T) {
 	source, position := parseBodyWithCursor(`module app;
 
@@ -266,6 +289,31 @@ fn void? render()
 	assert.Equal(t, "sdl3::Renderer", result.Get().GetFQN())
 	require.NotEmpty(t, methods)
 	assert.Equal(t, "Renderer.destroy", methods[0].GetName())
+}
+
+func TestLexicalReceiverIndexableForBareAccess_resolves_primitive_scalar_receiver_type(t *testing.T) {
+	state := NewTestState()
+	source, position := parseBodyWithCursor(`module app;
+
+fn void main()
+{
+	double a = 0.5;
+	a.|||
+}`)
+	state.registerDoc("app.c3", source)
+	doc := state.GetDoc("app.c3")
+	dot := sourcecode.NewWordBuilder(".", symbols.NewRange(position.Line, position.Character-1, position.Line, position.Character)).
+		WithAccessPath([]sourcecode.Word{
+			sourcecode.NewWord("a", symbols.NewRange(position.Line, position.Character-2, position.Line, position.Character-1)),
+		}).
+		Build()
+	search := NewSearchWithoutLog()
+
+	result := search.lexicalReceiverIndexableForAccess(&doc, position, &state.state, dot)
+
+	require.True(t, result.IsSome())
+	assert.Equal(t, "double", result.Get().GetName())
+	assert.False(t, result.Get().HasSourceCode())
 }
 
 func TestBuildCompletionList_bare_dot_global_pointer_variable_suggests_receiver_methods(t *testing.T) {
@@ -4663,6 +4711,7 @@ macro void Registry.add_component(&self, $Type, Entity entity)
 		{name: "empty", bodyLine: "|||", labels: []string{"self", "$Type", "entity"}},
 		{name: "self prefix", bodyLine: "s|||", labels: []string{"self"}},
 		{name: "compile-time type prefix", bodyLine: "$T|||", labels: []string{"$Type"}},
+		{name: "compile-time argument inside call", bodyLine: "component_type_id($T|||)", labels: []string{"$Type"}},
 		{name: "entity prefix", bodyLine: "ent|||", labels: []string{"entity"}},
 	}
 
@@ -4720,6 +4769,117 @@ macro void Registry.add_component(&self, $Type, Entity entity)
 		End:   position,
 	}
 	assert.Equal(t, expectedRange.ToLSP(), textEdit.Range)
+}
+
+func TestBuildCompletionList_typedCompileTimeMacroArgumentInsideCall(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+
+enum ComponentType : int
+{
+	TRANSFORM,
+}
+
+fn int component_type_id(ComponentType component_type) { return 0; }
+
+struct Entity
+{
+	int id;
+}
+
+macro void Entity.remove_component(&self, ComponentType $component_type)
+{
+	component_type_id($compo|||)
+}`)
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "$component_type")
+	assertCompletionKind(t, completionList, "$component_type", protocol.CompletionItemKindVariable)
+}
+
+func TestBuildCompletionList_typedCompileTimeMacroArgumentInsideCallAfterMacroLocal(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+
+enum ComponentType : int (typeid linked_type)
+{
+	TRANSFORM { TransformComponent::typeid },
+}
+
+struct Entity
+{
+	int id;
+}
+
+macro void Entity.add_component(&self, ComponentType $component_type)
+{
+	var $Type = $Typefrom($component_type.linked_type);
+	component_type_id($compo|||)
+}`)
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "$component_type")
+	assertCompletionKind(t, completionList, "$component_type", protocol.CompletionItemKindVariable)
+}
+
+func TestBuildCompletionList_typedCompileTimeMacroArgumentInsideCallBeforeMacroControlFlow(t *testing.T) {
+	source, position := parseBodyWithCursor(`module app;
+
+enum ComponentType : int (bool initialized, typeid linked_type)
+{
+	TRANSFORM { false, TransformComponent::typeid },
+}
+
+struct Pool { int count; }
+struct Entity { int id; }
+
+macro void Entity.add_component(&self, ComponentType $component_type, args...)
+{
+	var $Type = $Typefrom($component_type.linked_type);
+	component_type_id($compo|||)
+
+	$if $component_type.initialized:
+		$Type t;
+		t.init(...args);
+	$else
+		$Type t = { ...args };
+	$endif
+
+	Pool{Type}* pool = self.parent.get_pool($component_type);
+	pool.set(self.id, t);
+}`)
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc("app.c3", source)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "$component_type")
+	assertCompletionKind(t, completionList, "$component_type", protocol.CompletionItemKindVariable)
 }
 
 func TestBuildCompletionList_emptyPrefixInsideUnclosedMethodBodySuggestsParameters(t *testing.T) {
@@ -5785,6 +5945,27 @@ fn void test(String message, DString d)
 		assert.Contains(t, labels, "DString.concat", "expected full DString methods, got: %v", completionList)
 		assert.Contains(t, labels, "DString.append", "expected full DString methods, got: %v", completionList)
 		assert.Contains(t, labels, "DString.reserve", "expected full DString methods, got: %v", completionList)
+
+		source, position = parseBodyWithCursor(`module app;
+import std::core::string;
+
+fn void test(String message, DString d)
+{
+	d.a|||
+}`)
+		state.registerDoc("app.c3", source)
+
+		completionList = filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+		labels = completionLabelsByKind(completionList)
+
+		assert.Contains(t, labels, "DString.append", "expected typed-prefix DString methods, got: %v", completionList)
+		assert.NotContains(t, labels, "DString.reserve", "expected typed-prefix DString completion to filter by method name, got: %v", completionList)
 	}
 
 	t.Run("source build", assertBuiltinMethodCompletions)
@@ -6603,6 +6784,80 @@ import ig|||
 	}
 }
 
+func TestBuildCompletionList_importContextReplacesExistingTargetToken(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("sdl.c3", "module sdl;\n")
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+
+import s|||dl;
+`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	var sdlCompletion option.Option[protocol.CompletionItem]
+	for _, item := range completionList {
+		if item.Label == "sdl" {
+			sdlCompletion = option.Some(item)
+			break
+		}
+	}
+
+	require.True(t, sdlCompletion.IsSome(), "expected sdl import completion, got: %v", completionList)
+	textEdit := sdlCompletion.Get().TextEdit.(protocol.TextEdit)
+	assert.Equal(t, "sdl", textEdit.NewText)
+	assert.Equal(t, protocol_utils.NewLSPRange(2, 7, 2, 10), textEdit.Range)
+}
+
+func TestBuildCompletionList_importContextNestedPathSuggestsNextSegment(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("io.c3", "module std::io;\n")
+	state.registerDoc("math.c3", "module std::math;\n")
+
+	cursorlessBody, position := parseBodyWithCursor(`module app;
+
+import std::|||io;
+`)
+	state.registerDoc("app.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	labels := completionLabelsByKind(completionList)
+	assert.Contains(t, labels, "io", "expected std:: child segment completion, got: %v", completionList)
+	assert.Contains(t, labels, "math", "expected std:: child segment completion, got: %v", completionList)
+	assert.NotContains(t, labels, "std::io", "nested import completion should present the next path segment")
+
+	var ioCompletion option.Option[protocol.CompletionItem]
+	for _, item := range completionList {
+		if item.Label == "io" {
+			ioCompletion = option.Some(item)
+			break
+		}
+	}
+
+	require.True(t, ioCompletion.IsSome(), "expected io import completion, got: %v", completionList)
+	textEdit := ioCompletion.Get().TextEdit.(protocol.TextEdit)
+	assert.Equal(t, "io", textEdit.NewText)
+	assert.Equal(t, protocol_utils.NewLSPRange(2, 12, 2, 14), textEdit.Range)
+}
+
 func TestBuildCompletionList_resolves_current_submodule_members_without_import(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()
@@ -6790,6 +7045,175 @@ func TestBuildCompletionList_imported_value_symbols_require_module_path(t *testi
 	})
 }
 
+// A submodule such as `ge2d::ecs` is implicitly imported by its parent module
+// `ge2d` (and vice versa) in C3, so its public functions and values must appear
+// in bare-scope completion from the parent, just like its types already do. This
+// differs from an unrelated `import sdl` module, whose values require a `sdl::`
+// module path.
+func TestBuildCompletionList_submodule_symbols_visible_in_bare_scope(t *testing.T) {
+	buildParentCompletion := func(t *testing.T, prefix string) map[string][]protocol.CompletionItemKind {
+		t.Helper()
+
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc(
+			"registry.c3",
+			`module ge2d::ecs;
+
+			struct Registry {}
+			const int MAX_SYSTEMS = 16;
+			int system_count;
+
+			fn void addSystem(Registry* self) {}
+			fn SystemType*? getSystem(Registry* self)<SystemType> { return null; }`,
+		)
+
+		cursorlessBody, position := parseBodyWithCursor(`module ge2d;
+
+			fn void render() {
+				` + prefix + `
+			}`)
+		state.registerDoc("game.c3", cursorlessBody)
+
+		return completionLabelsByKind(filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "game.c3",
+			},
+			&state.state,
+		)))
+	}
+
+	t.Run("submodule generic function is visible in bare scope", func(t *testing.T) {
+		labels := buildParentCompletion(t, `getS|||`)
+
+		assert.Contains(t, labels["getSystem"], protocol.CompletionItemKindFunction)
+	})
+
+	t.Run("submodule plain function is visible in bare scope", func(t *testing.T) {
+		labels := buildParentCompletion(t, `addS|||`)
+
+		assert.Contains(t, labels["addSystem"], protocol.CompletionItemKindFunction)
+	})
+
+	t.Run("submodule type is visible in bare scope", func(t *testing.T) {
+		labels := buildParentCompletion(t, `Reg|||`)
+
+		assert.Contains(t, labels["Registry"], protocol.CompletionItemKindStruct)
+	})
+}
+
+// Member completion on the result of a generic free-function call must resolve
+// the call's substituted return type through the `{...}` type argument and the
+// `!` rethrow, mirroring `getSystem{RenderSystem}(self.registry)!.update()` from
+// game.c3.
+func TestBuildCompletionList_generic_call_rethrow_member_completion(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"registry.c3",
+		`module ge2d::ecs;
+
+		struct Registry { int x; }
+		struct RenderSystem { int y; }
+		fn void RenderSystem.update(&self, int renderer) {}
+		fn SystemType*? getSystem(Registry* self)<SystemType> { return null; }`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module ge2d;
+
+		fn void render(Registry* registry) {
+			getSystem{RenderSystem}(registry)!.up|||
+		}`)
+	state.registerDoc("game.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "game.c3"},
+		&state.state,
+	))
+
+	labels := completionLabelsByKind(completionList)
+	assert.Contains(t, labels["RenderSystem.update"], protocol.CompletionItemKindMethod,
+		"expected update() method on the substituted RenderSystem return type")
+}
+
+// End-to-end reproduction of game.c3 line 210: a `Game.render(&self)` method
+// calling `getSystem{RenderSystem}(self.registry)!.update(...)`, where the
+// receiver argument is itself a struct member access. Covers both the generic
+// substitution and the member-access argument being skipped by the scanner.
+func TestBuildCompletionList_game_render_generic_system_member_completion(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+	state.registerDoc(
+		"ecs.c3",
+		`module ge2d::ecs;
+
+		struct Registry { int x; }
+		struct RenderSystem { int y; }
+		fn void RenderSystem.update(&self, void* renderer) {}
+		fn SystemType*? getSystem(Registry* self)<SystemType> { return null; }`,
+	)
+
+	cursorlessBody, position := parseBodyWithCursor(`module ge2d;
+
+		struct Game {
+			Registry* registry;
+			void* renderer;
+		}
+
+		fn void Game.render(&self) {
+			getSystem{RenderSystem}(self.registry)!.up|||
+		}`)
+	state.registerDoc("game.c3", cursorlessBody)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "game.c3"},
+		&state.state,
+	))
+
+	labels := completionLabelsByKind(completionList)
+	assert.Contains(t, labels["RenderSystem.update"], protocol.CompletionItemKindMethod,
+		"expected update() method resolved through getSystem{RenderSystem}(self.registry)!")
+}
+
+// A method whose receiver is named something other than `self` (here `&g`) must
+// still resolve the receiver in scope and offer the type's fields and methods on
+// `g.`, matching `game.c3`'s `fn void? Game.init(&g, ...)`.
+func TestBuildCompletionList_custom_receiver_name_completions(t *testing.T) {
+	build := func(t *testing.T, body string) map[string][]protocol.CompletionItemKind {
+		t.Helper()
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		cursorlessBody, position := parseBodyWithCursor(body)
+		state.registerDoc("game.c3", cursorlessBody)
+		return completionLabelsByKind(filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{Position: position, DocURI: "game.c3"},
+			&state.state,
+		)))
+	}
+
+	t.Run("custom receiver name appears in scope completion", func(t *testing.T) {
+		labels := build(t, `module ge2d;
+			struct Game { int health; }
+			fn void Game.init(&g) {
+				g|||
+			}`)
+		assert.Contains(t, labels, "g", "receiver 'g' should be an in-scope symbol")
+	})
+
+	t.Run("custom receiver member access offers fields and methods", func(t *testing.T) {
+		labels := build(t, `module ge2d;
+			struct Game { int health; bool running; }
+			fn void Game.boot() {}
+			fn void Game.init(&g) {
+				g.|||
+			}`)
+		assert.Contains(t, labels["health"], protocol.CompletionItemKindField)
+		assert.Contains(t, labels["running"], protocol.CompletionItemKindField)
+		assert.Contains(t, labels["Game.boot"], protocol.CompletionItemKindMethod)
+	})
+}
+
 func TestBuildCompletionList_cross_module_private_filtered(t *testing.T) {
 	// @private symbols from imported modules should NOT appear in completions.
 	state := NewTestState()
@@ -6947,6 +7371,75 @@ func TestBuildCompletionList_modulePrivateAppliesToChildDeclarationsUnlessPublic
 	assertCompletionLabels(t, completionList, "log", "warn", "err")
 	assertCompletionLabelMissing(t, completionList, "Logger")
 	assertCompletionLabelMissing(t, completionList, "Severity")
+	assertCompletionLabelMissing(t, completionList, "logger")
+	assertCompletionLabelMissing(t, completionList, "init_logger")
+}
+
+func TestBuildCompletionList_explicitPrivateSiblingImportSuggestsModuleInMacroBody(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc(
+		"logger.c3",
+		`module ge2d::logger @private;
+
+		fn void log(String message, args...) @public {}
+		fn void init_logger() {}`)
+
+	registrySource, position := parseBodyWithCursor(`module ge2d::ecs;
+	import ge2d::logger;
+
+	struct Registry {}
+
+	macro void Registry.add_component(&self)
+	{
+		log|||
+	}`)
+	state.registerDoc("registry.c3", registrySource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "registry.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "logger")
+	assertCompletionKind(t, completionList, "logger", protocol.CompletionItemKindModule)
+}
+
+func TestBuildCompletionList_explicitPrivateSiblingImportSuggestsPublicModuleMembers(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc(
+		"logger.c3",
+		`module ge2d::logger @private;
+
+		struct Logger {}
+		Logger logger;
+		fn void log(String message, args...) @public {}
+		fn void warn(String message, args...) @public {}
+		fn void init_logger() {}`)
+
+	registrySource, position := parseBodyWithCursor(`module ge2d::ecs;
+	import ge2d::logger;
+
+	fn void setup()
+	{
+		logger::|||
+	}`)
+	state.registerDoc("registry.c3", registrySource)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "registry.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "log", "warn")
+	assertCompletionLabelMissing(t, completionList, "Logger")
 	assertCompletionLabelMissing(t, completionList, "logger")
 	assertCompletionLabelMissing(t, completionList, "init_logger")
 }
@@ -7271,6 +7764,206 @@ func TestBuildCompletionList_module_path_should_not_show_enum_values(t *testing.
 	}
 }
 
+func TestBuildCompletionList_type_reflection_properties(t *testing.T) {
+	buildCompletion := func(t *testing.T, expression string) []protocol.CompletionItem {
+		t.Helper()
+
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc(
+			"colors.c3",
+			`module colors;
+
+constdef ExternalColor : int
+{
+	RED = 1,
+	BLUE = 2,
+}`,
+		)
+		cursorlessBody, position := parseBodyWithCursor(`module app;
+import colors;
+
+enum Mode : int (String label)
+{
+	FAST { "fast" },
+	SLOW { "slow" },
+}
+
+constdef LocalColor : int
+{
+	GREEN = 1,
+	YELLOW = 2,
+}
+
+struct Shape
+{
+	int width;
+	inline Mode mode;
+}
+
+bitstruct Flags : uint
+{
+	bool enabled : 0;
+}
+
+alias TestFunc = fn int(int x, double f);
+
+fn void main()
+{
+	` + expression + `
+}`)
+		state.registerDoc("app.c3", cursorlessBody)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+	}
+
+	t.Run("enum exposes documented reflection values", func(t *testing.T) {
+		completionList := buildCompletion(t, `Mode::|||`)
+
+		assertCompletionLabels(t, completionList, "alignment", "from_ordinal", "has_equals", "is_ordered", "len", "lookup_field", "members", "methods", "inner", "kind", "name", "qname", "cname", "size", "get_tag", "has_tag", "typeid", "values")
+		assertCompletionKind(t, completionList, "values", protocol.CompletionItemKindField)
+		assertCompletionKind(t, completionList, "from_ordinal", protocol.CompletionItemKindMethod)
+		assertCompletionLabelMissing(t, completionList, "params")
+		assertCompletionLabelMissing(t, completionList, "returns")
+	})
+
+	t.Run("enum reflection filters by typed prefix", func(t *testing.T) {
+		completionList := buildCompletion(t, `Mode::v|||`)
+
+		assertCompletionLabels(t, completionList, "values")
+		assertCompletionLabelMissing(t, completionList, "members")
+	})
+
+	t.Run("constdef reflection works through imported module path", func(t *testing.T) {
+		completionList := buildCompletion(t, `colors::ExternalColor::v|||`)
+
+		assertCompletionLabels(t, completionList, "values")
+		assertCompletionKind(t, completionList, "values", protocol.CompletionItemKindField)
+		assertCompletionLabelMissing(t, completionList, "members")
+	})
+
+	t.Run("struct and bitstruct expose aggregate reflection values", func(t *testing.T) {
+		structCompletion := buildCompletion(t, `Shape::|||`)
+		assertCompletionLabels(t, structCompletion, "members", "methods", "is_substruct", "parent", "kind", "name", "qname", "cname", "size", "typeid")
+		assertCompletionLabelMissing(t, structCompletion, "values")
+
+		bitstructCompletion := buildCompletion(t, `Flags::|||`)
+		assertCompletionLabels(t, bitstructCompletion, "members", "methods", "inner", "parent", "kind", "name", "qname", "cname", "size", "typeid")
+		assertCompletionLabelMissing(t, bitstructCompletion, "values")
+	})
+
+	t.Run("primitive scalar reflection is type specific", func(t *testing.T) {
+		intCompletion := buildCompletion(t, `int::|||`)
+		assertCompletionLabels(t, intCompletion, "alignment", "has_equals", "is_ordered", "max", "min", "methods", "kind", "name", "qname", "size", "typeid")
+		assertCompletionLabelMissing(t, intCompletion, "values")
+		assertCompletionLabelMissing(t, intCompletion, "nan")
+
+		doubleCompletion := buildCompletion(t, `double::|||`)
+		assertCompletionLabels(t, doubleCompletion, "alignment", "has_equals", "is_ordered", "max", "min", "nan", "inf", "methods", "kind", "name", "qname", "size", "typeid")
+		assertCompletionLabelMissing(t, doubleCompletion, "values")
+	})
+
+	t.Run("function alias reflection exposes params and returns", func(t *testing.T) {
+		completionList := buildCompletion(t, `TestFunc::|||`)
+
+		assertCompletionLabels(t, completionList, "alignment", "has_equals", "is_ordered", "methods", "kind", "name", "qname", "cname", "params", "returns", "size", "typeid")
+		assertCompletionLabelMissing(t, completionList, "values")
+		assertCompletionLabelMissing(t, completionList, "members")
+	})
+
+	t.Run("macro type value local exposes broad reflection values", func(t *testing.T) {
+		cursorlessBody, position := parseBodyWithCursor(`module app;
+
+macro void add_component(ComponentType $component_type)
+{
+	var $Type = $Typefrom($component_type.linked_type);
+	$Type::|||
+}`)
+
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc("app.c3", cursorlessBody)
+
+		completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+
+		assertCompletionLabels(t, completionList, "alignment", "has_equals", "is_ordered", "methods", "kind", "name", "qname", "size", "typeid")
+		assertCompletionLabelMissing(t, completionList, "values")
+		assertCompletionLabelMissing(t, completionList, "members")
+	})
+}
+
+func TestBuildCompletionList_type_reflection_return_values(t *testing.T) {
+	buildCompletion := func(t *testing.T, expression string) []protocol.CompletionItem {
+		t.Helper()
+
+		cursorlessBody, position := parseBodyWithCursor(`module app;
+
+enum Mode : int (String label)
+{
+	FAST { "fast" },
+	SLOW { "slow" },
+}
+
+struct Shape
+{
+	int width;
+	Mode mode;
+}
+
+alias TestFunc = fn int(int x, double f);
+
+fn void main()
+{
+	` + expression + `
+}`)
+
+		state := NewTestState()
+		search := NewSearchWithoutLog()
+		state.registerDoc("app.c3", cursorlessBody)
+
+		return filterOutKeywordSuggestions(search.BuildCompletionList(
+			context.CursorContext{
+				Position: position,
+				DocURI:   "app.c3",
+			},
+			&state.state,
+		))
+	}
+
+	t.Run("enum values element exposes enum value reflection fields and associated values", func(t *testing.T) {
+		completionList := buildCompletion(t, `Mode::values[0].|||`)
+
+		assertCompletionLabels(t, completionList, "description", "ordinal", "label")
+		assertCompletionKind(t, completionList, "description", protocol.CompletionItemKindField)
+	})
+
+	t.Run("member reflection element exposes reflected member fields", func(t *testing.T) {
+		completionList := buildCompletion(t, `Shape::members[0].|||`)
+
+		assertCompletionLabels(t, completionList, "name", "qname", "cname", "type", "offset", "size", "alignment")
+		assertCompletionKind(t, completionList, "type", protocol.CompletionItemKindField)
+	})
+
+	t.Run("function parameter reflection element exposes ReflectedParam fields", func(t *testing.T) {
+		completionList := buildCompletion(t, `TestFunc::params[0].|||`)
+
+		assertCompletionLabels(t, completionList, "name", "type")
+		assertCompletionKind(t, completionList, "type", protocol.CompletionItemKindField)
+	})
+}
+
 func TestBuildCompletionList_struct_bare_dot_suggest_all_its_members(t *testing.T) {
 	state := NewTestState()
 	state.registerDoc("test.c3",
@@ -7344,6 +8037,52 @@ fn void main()
 
 	assertCompletionLabels(t, completionList, "front_facing", "normal")
 	assertCompletionKind(t, completionList, "front_facing", protocol.CompletionItemKindField)
+}
+
+// A compound literal typed only by an explicit cast, `(Type){ .field }`, is the
+// canonical way to assert an aggregate literal's type when it is passed to an
+// untyped macro parameter (e.g. `entity.addComponent((Transform){...})`). The
+// cast must drive member completion since no declaration or typed parameter is
+// available.
+func TestBuildCompletionList_initializer_cast_literal_suggests_members(t *testing.T) {
+	source := `module app;
+
+struct Entity { int id; }
+struct TransformComponent
+{
+	int position;
+	int scale;
+	int rotation;
+}
+macro void Entity.addComponent(&self, value) {}
+
+fn void main(Entity tank)
+{
+	%s
+}`
+
+	t.Run("cast literal into untyped macro argument", func(t *testing.T) {
+		list := filterOutKeywordSuggestions(CompleteAtCursor(
+			fmt.Sprintf(source, `tank.addComponent((TransformComponent) { .||| });`)))
+		assertCompletionLabels(t, list, "position", "scale", "rotation")
+		assertCompletionKind(t, list, "position", protocol.CompletionItemKindField)
+		// Must not fall back to scope symbols.
+		assertCompletionLabelMissing(t, list, "Entity")
+		assertCompletionLabelMissing(t, list, "TransformComponent")
+	})
+
+	t.Run("bare cast literal assignment", func(t *testing.T) {
+		list := filterOutKeywordSuggestions(CompleteAtCursor(
+			fmt.Sprintf(source, `TransformComponent c = (TransformComponent) { .||| };`)))
+		assertCompletionLabels(t, list, "position", "scale", "rotation")
+	})
+
+	t.Run("cast literal member prefix filters", func(t *testing.T) {
+		list := filterOutKeywordSuggestions(CompleteAtCursor(
+			fmt.Sprintf(source, `tank.addComponent((TransformComponent) { .pos||| });`)))
+		assertCompletionLabels(t, list, "position")
+		assertCompletionLabelMissing(t, list, "scale")
+	})
 }
 
 func TestBuildCompletionList_initializer_struct_return_suggests_members(t *testing.T) {
@@ -7731,6 +8470,341 @@ fn void system_ready()
 	assertCompletionKind(t, completionList, "Signature.contains_all", protocol.CompletionItemKindMethod)
 }
 
+func TestBuildCompletionList_typedPrefixPreservesAliasReceiverMethodOnPrimitiveAlias(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module rtiow;
+
+alias Vec3 = double[<3>];
+
+struct Ray
+{
+	Vec3 direction;
+}
+
+fn bool Vec3.near_zero(self) @inline { return true; }
+
+fn void render()
+{
+	Ray current_ray;
+	current_ray.direction.n|||
+}`))
+
+	assertCompletionLabels(t, completionList, "Vec3.near_zero")
+	assertCompletionKind(t, completionList, "Vec3.near_zero", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_typedPrefixFindsWildcardVectorReceiverMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("vector.c3", `module std::math;
+
+macro double[<*>] double[<*>].normalize(double[<*>] x) => x;
+macro double double[<*>].length_sq(double[<*>] x) => 0.0;
+`)
+	source, position := parseBodyWithCursor(`module rtiow;
+import std::math;
+
+alias Vec3 = double[<3>];
+
+struct Ray
+{
+	Vec3 direction;
+}
+
+fn void render()
+{
+	Ray current_ray;
+	current_ray.direction.n|||
+}`)
+	state.registerDoc("camera.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "camera.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "double[<*>].normalize")
+	assertCompletionKind(t, completionList, "double[<*>].normalize", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_bareDotOnNativeVectorAliasSuggestsComponents(t *testing.T) {
+	completionList := filterOutKeywordSuggestions(CompleteAtCursor(`module rtiow;
+
+alias Vec3 = double[<3>];
+
+fn void render()
+{
+	Vec3 offset;
+	offset.|||
+}`))
+
+	assertCompletionLabels(t, completionList, "x", "y", "z")
+	assertCompletionKind(t, completionList, "x", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "y", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "z", protocol.CompletionItemKindField)
+	assertCompletionLabelMissing(t, completionList, "w")
+}
+
+func TestBuildCompletionList_dotTriggerOnNativeVectorAliasWithExistingSuffixSuggestsComponents(t *testing.T) {
+	source, position := parseBodyWithCursor(`module rtiow;
+
+alias Vec3 = double[<3>];
+
+fn void render()
+{
+	Vec3 offset;
+	offset.|||x
+}`)
+	state := NewTestState()
+	state.registerDoc("camera.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "camera.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "x", "y", "z")
+	assertCompletionKind(t, completionList, "x", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "y", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "z", protocol.CompletionItemKindField)
+}
+
+func TestBuildCompletionList_dotTriggerOnNestedNativeVectorAliasSuggestsComponentsAndWildcardMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("vector.c3", `module std::math;
+
+macro double[<*>] double[<*>].normalize(double[<*>] x) => x;
+macro double double[<*>].length_sq(double[<*>] x) => 0.0;
+`)
+	source, position := parseBodyWithCursor(`module rtiow;
+import std::math;
+
+alias Vec3 = double[<3>];
+
+struct Ray
+{
+	Vec3 direction;
+}
+
+fn bool Vec3.near_zero(self) @inline { return true; }
+
+fn void render()
+{
+	Ray current_ray;
+	current_ray.direction.|||normalize()
+}`)
+	state.registerDoc("camera.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "camera.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "x", "y", "z", "Vec3.near_zero", "double[<*>].normalize", "double[<*>].length_sq")
+	assertCompletionKind(t, completionList, "x", protocol.CompletionItemKindField)
+	assertCompletionKind(t, completionList, "double[<*>].normalize", protocol.CompletionItemKindMethod)
+	normalizeItem := requireCompletionItem(t, completionList, "double[<*>].normalize")
+	require.NotNil(t, normalizeItem.SortText)
+	assert.Less(t, *normalizeItem.SortText, "len")
+}
+
+func TestBuildCompletionList_bareDotOnPrimitiveScalarSuggestsImportedReceiverMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("bits.c3", `module std::bits;
+
+macro int int.popcount(self) => 0;
+macro int int.ctz(self) => 0;
+`)
+	state.registerDoc("math.c3", `module std::math;
+
+macro int int.sat_add(int x, int y) => x + y;
+macro bool int.is_even(int x) => true;
+`)
+	source, position := parseBodyWithCursor(`module app;
+import std::bits;
+import std::math;
+
+fn void main()
+{
+	int scalar;
+	scalar.|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "int.popcount", "int.ctz", "int.sat_add", "int.is_even")
+	assertCompletionKind(t, completionList, "int.popcount", protocol.CompletionItemKindMethod)
+	assertCompletionKind(t, completionList, "int.sat_add", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_typedPrefixOnPrimitiveScalarSuggestsImportedReceiverMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("math.c3", `module std::math;
+
+macro int int.sat_add(int x, int y) => x + y;
+macro int int.sat_sub(int x, int y) => x - y;
+macro bool int.is_even(int x) => true;
+`)
+	source, position := parseBodyWithCursor(`module app;
+import std::math;
+
+fn void main()
+{
+	int scalar;
+	scalar.sat_|||
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "int.sat_add", "int.sat_sub")
+	assertCompletionLabelMissing(t, completionList, "int.is_even")
+	assertCompletionKind(t, completionList, "int.sat_add", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_bareDotOnNestedPrimitiveScalarInitializerSuggestsImportedReceiverMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("math.c3", `module std::math;
+
+macro double double.ceil(double x) => x;
+macro double double.floor(double x) => x;
+macro double double.to_degrees(double radians) => radians;
+`)
+	source, position := parseBodyWithCursor(`module app;
+import std::math;
+
+fn void main()
+{
+	if (true)
+	{
+		double a = 0.5;
+		a.|||
+	}
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "double.ceil", "double.floor", "double.to_degrees")
+	assertCompletionKind(t, completionList, "double.ceil", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_bareDotOnPrimitiveScalarAfterAccessInitializerSuggestsImportedReceiverMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("math.c3", `module std::math;
+
+macro double double.ceil(double x) => x;
+macro double double.floor(double x) => x;
+macro double double.to_degrees(double radians) => radians;
+`)
+	source, position := parseBodyWithCursor(`module app;
+import std::math;
+
+def Vec3 = double[<3>];
+struct Ray { Vec3 direction; }
+struct Camera {}
+
+fn void Camera.ray_color(&self, Ray r)
+{
+	Ray current_ray = r;
+	if (true)
+	{
+		Vec3 unit_direction = current_ray.direction.normalize();
+		double a = 0.5 * (unit_direction.y + 1.0);
+		a.|||
+	}
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position:          position,
+			DocURI:            "app.c3",
+			CompletionTrigger: ".",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "double.ceil", "double.floor", "double.to_degrees")
+	assertCompletionKind(t, completionList, "double.ceil", protocol.CompletionItemKindMethod)
+}
+
+func TestBuildCompletionList_typedPrefixOnTypedefReceiverPreservesAliasMethods(t *testing.T) {
+	state := NewTestState()
+	state.registerDoc("dstring.c3", `module std::core::dstring;
+
+typedef DString (OutStream) = DStringOpaque*;
+typedef DStringOpaque = void;
+interface OutStream {}
+
+fn void DString.append(&self, String suffix) {}
+fn void DString.append_bytes(&self, char[] bytes) {}
+fn void DString.reserve(&self, sz capacity) {}
+`)
+	state.registerDoc("io.c3", `module std::io;
+`)
+	source, position := parseBodyWithCursor(`module app;
+import std::io;
+
+fn void render()
+{
+	DString output;
+	output.a|||
+	output.init(mem);
+}`)
+	state.registerDoc("app.c3", source)
+
+	search := NewSearchWithoutLog()
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{
+			Position: position,
+			DocURI:   "app.c3",
+		},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "DString.append", "DString.append_bytes")
+	assertCompletionLabelMissing(t, completionList, "DString.reserve")
+	assertCompletionKind(t, completionList, "DString.append", protocol.CompletionItemKindMethod)
+}
+
 func TestBuildCompletionList_receiverMethodIndexFiltersUnimportedMethodModule(t *testing.T) {
 	state := NewTestState()
 	state.registerDoc("lib.c3", `module lib;
@@ -7929,6 +9003,49 @@ func TestBuildCompletionList_enumMembersCompleteExpectedReceiverMacroQualifiedPr
 	assertCompletionKind(t, completionList, "TRANSFORM", protocol.CompletionItemKindEnumMember)
 	assertCompletionKind(t, completionList, "VELOCITY", protocol.CompletionItemKindEnumMember)
 	assertCompletionLabelMissing(t, completionList, "ComponentType.TRANSFORM")
+}
+
+func TestBuildCompletionList_dotTriggerOnMacroEnumArgumentSuggestsAssociatedValues(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	state.registerDoc("component.c3", `module ge2d::components;
+
+enum ComponentType : int (bool initialized, typeid linked_type)
+{
+	TRANSFORM  { false, TransformComponent::typeid },
+	VELOCITY   { false, VelocityComponent::typeid },
+	RIGID_BODY { false, RigidBodyComponent::typeid },
+}
+`)
+
+	entitySource, position := parseBodyWithCursor(`module ge2d::ecs;
+
+import ge2d::components;
+
+struct Entity
+{
+	int id;
+}
+
+macro void? Entity.add_component(&self, ComponentType $component_type, args...)
+{
+	var $Type = $Typefrom($component_type.|||)
+}
+`)
+	state.registerDoc("entity.c3", entitySource)
+
+	completionList := filterOutKeywordSuggestions(search.BuildCompletionList(
+		context.CursorContext{Position: position, DocURI: "entity.c3", CompletionTrigger: "."},
+		&state.state,
+	))
+
+	assertCompletionLabels(t, completionList, "initialized", "linked_type", "TRANSFORM", "VELOCITY", "RIGID_BODY")
+	assertCompletionKind(t, completionList, "initialized", protocol.CompletionItemKindVariable)
+	assertCompletionKind(t, completionList, "linked_type", protocol.CompletionItemKindVariable)
+	assertCompletionKind(t, completionList, "TRANSFORM", protocol.CompletionItemKindEnumMember)
+	assertCompletionKind(t, completionList, "VELOCITY", protocol.CompletionItemKindEnumMember)
+	assertCompletionKind(t, completionList, "RIGID_BODY", protocol.CompletionItemKindEnumMember)
 }
 
 func TestPatchBrokenSeparatorsInRangeOnlyPatchesContainingRange(t *testing.T) {
@@ -8442,6 +9559,12 @@ func TestPatchIncompleteStatementAtCursor(t *testing.T) {
 			name:           "compile-time type prefix is normalized and terminated",
 			source:         "$T|||\nRenderer* renderer;",
 			expectedSource: "_T;\nRenderer* renderer;",
+			shouldPatch:    true,
+		},
+		{
+			name:           "compile-time type prefix inside call is normalized",
+			source:         "component_type_id($T|||)\nRenderer* renderer;",
+			expectedSource: "component_type_id(_T);\nRenderer* renderer;",
 			shouldPatch:    true,
 		},
 	}

@@ -56,6 +56,21 @@ func TestExtractSymbols_Functions_returns_optional_type(t *testing.T) {
 	})
 }
 
+func TestExtractSymbols_Functions_records_generic_parameters(t *testing.T) {
+	source := `fn SystemType*? getSystem(Registry* self)<SystemType> {
+		return null;
+	}`
+	docId := "docId"
+	doc := document.NewDocument(docId, source)
+	parser := createParser()
+
+	symbols, _ := parser.ParseSymbols(&doc)
+	fn := symbols.Get("docid").GetChildrenFunctionByName("getSystem")
+	assert.True(t, fn.IsSome(), "Function was not found")
+	assert.Equal(t, []string{"SystemType"}, fn.Get().GenericParameters(), "Generic parameters")
+	assert.Equal(t, "SystemType*?", fn.Get().GetReturnType().String(), "Return type")
+}
+
 func TestExtractSymbols_Functions_Declaration(t *testing.T) {
 	source := `fn void init_window(int width, int height, char* title) @extern("InitWindow");`
 	docId := "docId"
@@ -504,6 +519,37 @@ func TestExtractSymbols_StructMemberFunctionWithArguments(t *testing.T) {
 	})
 }
 
+// C3 does not require a method's receiver to be named `self`; any identifier in
+// the first-parameter position is the receiver and must be typed as the method's
+// type (a pointer for the `&` reference form).
+func TestExtractSymbols_MethodReceiverAnyName(t *testing.T) {
+	cases := []struct {
+		receiver     string
+		expectedName string
+		expectedType string
+	}{
+		{"&g", "g", "Game*"},
+		{"g", "g", "Game"},
+		{"&self", "self", "Game*"},
+		{"self", "self", "Game"},
+		{"Game* game", "game", "Game*"}, // explicit type keeps working for any name
+	}
+	for _, tc := range cases {
+		t.Run(tc.receiver, func(t *testing.T) {
+			source := "module app;\nstruct Game { int health; }\nfn void Game.init(" + tc.receiver + ") {\n}"
+			doc := document.NewDocument("docid", source)
+			parser := createParser()
+			symbols, _ := parser.ParseSymbols(&doc)
+
+			fn := symbols.Get("app").GetChildrenFunctionByName("Game.init")
+			assert.True(t, fn.IsSome(), "Method was not found")
+			variable := fn.Get().Variables[tc.expectedName]
+			assert.NotNil(t, variable, "receiver variable %q not found", tc.expectedName)
+			assert.Equal(t, tc.expectedType, variable.GetType().String(), "receiver type")
+		})
+	}
+}
+
 func TestExtractSymbols_StructMemberMacroWithArguments(t *testing.T) {
 	source := `macro Object* UserStruct.@method(self, int* pointer; @body) {
 		@body();
@@ -677,6 +723,28 @@ func TestExtractSymbols_StructMemberMacroWithArguments(t *testing.T) {
 		assert.Equal(t, idx.NewRange(0, 37, 0, 42), variable.GetIdRange())
 		assert.Equal(t, idx.NewRange(0, 37, 0, 42), variable.GetDocumentRange())
 		assert.NotContains(t, fn.Get().Variables, "$arg#1")
+	})
+
+	t.Run("Finds compile-time type var declarations in macros", func(t *testing.T) {
+		source := `macro void Entity.add_component(&self, ComponentType $component_type) {
+			var $Type = $Typefrom($component_type.linked_type);
+			$Type::name;
+		}`
+		docId := "docId"
+		doc := document.NewDocument(docId, source)
+		parser := createParser()
+		symbols, _ := parser.ParseSymbols(&doc)
+
+		fn := symbols.Get("docid").GetChildrenFunctionByName("Entity.add_component")
+		assert.True(t, fn.IsSome(), "Method macro was not found")
+
+		variable := fn.Get().Variables["$Type"]
+		if !assert.NotNil(t, variable) {
+			return
+		}
+		assert.Equal(t, "$Type", variable.GetName())
+		assert.True(t, variable.HasCompileTimeTypeInfo())
+		assert.Equal(t, "$Typefrom($component_type.linked_type)", variable.GetCompileTimeTypeInfo().Get().SourceExpression)
 	})
 }
 

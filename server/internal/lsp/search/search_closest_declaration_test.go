@@ -56,6 +56,37 @@ fn void main()
 	assert.Equal(t, findRange(source, "borderless"), member.GetIdRange())
 }
 
+// A dot-designated member of a cast-typed compound literal, `(Type){ .field }`,
+// must resolve to its declaration so hover and go-to-definition work on the
+// field, matching the completion inference for the same construct.
+func TestFindSymbolDeclarationInWorkspace_initializer_cast_literal_member(t *testing.T) {
+	state := NewTestState()
+	search := NewSearchWithoutLog()
+
+	source, position := parseBodyWithCursor(`module app;
+
+struct Entity { int id; }
+struct TransformComponent
+{
+	int position;
+	int rotation;
+}
+macro void Entity.addComponent(&self, value) {}
+
+fn void main(Entity tank)
+{
+	tank.addComponent((TransformComponent) { .pos|||ition = 1 });
+}`)
+	state.registerDoc("app.c3", source)
+
+	symbolOption := search.FindSymbolDeclarationInWorkspace("app.c3", position, &state.state)
+
+	require.True(t, symbolOption.IsSome(), "cast literal initializer member should resolve")
+	member, ok := symbolOption.Get().(*idx.StructMember)
+	require.True(t, ok, "expected struct member, got %T", symbolOption.Get())
+	assert.Equal(t, "position", member.GetName())
+}
+
 func TestFindSymbolDeclarationInWorkspace_concurrentRefreshDoesNotLoseModulePathDefinition(t *testing.T) {
 	state := NewTestState()
 	search := NewSearchWithoutLog()

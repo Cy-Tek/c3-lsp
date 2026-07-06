@@ -913,3 +913,67 @@ func TestProjectState_findClosestSymbolDeclaration_access_path_with_generics(t *
 		assert.Equal(t, "Room.paint", fun.GetFullName())
 	})
 }
+
+// A call returning an optional (`Type*?`/`Type?`) is unwrapped by the rethrow
+// `!` or force-unwrap `!!` operator, so member access on the result resolves.
+func TestProjectState_findClosestSymbolDeclaration_access_path_rethrow_unwraps_optional_call(t *testing.T) {
+	header := `module app;
+
+	struct RenderSystem { int y; }
+	fn void RenderSystem.update(&self) {}
+
+	fn RenderSystem*? getPtrOpt() { return null; }
+	fn RenderSystem?  getValOpt() { return null; }
+	`
+
+	assertResolvesUpdate := func(t *testing.T, expr string) {
+		t.Helper()
+		symbolOption := SearchUnderCursor_AccessPath(header + "\n\tfn void run() {\n\t\t" + expr + "\n\t}")
+		assert.True(t, symbolOption.IsSome(), "member not resolved for %q", expr)
+		fun, ok := symbolOption.Get().(*idx.Function)
+		assert.True(t, ok, "expected a function for %q", expr)
+		assert.Equal(t, "RenderSystem.update", fun.GetName())
+	}
+
+	t.Run("rethrow on optional pointer call", func(t *testing.T) {
+		assertResolvesUpdate(t, `getPtrOpt()!.up|||date();`)
+	})
+	t.Run("force unwrap on optional pointer call", func(t *testing.T) {
+		assertResolvesUpdate(t, `getPtrOpt()!!.up|||date();`)
+	})
+	t.Run("rethrow on optional value call", func(t *testing.T) {
+		assertResolvesUpdate(t, `getValOpt()!.up|||date();`)
+	})
+}
+
+// A free generic function's return type is substituted with the `{...}` type
+// argument supplied at the call site, so member access on the result resolves.
+func TestProjectState_findClosestSymbolDeclaration_access_path_free_generic_call(t *testing.T) {
+	header := `module ge2d::ecs;
+
+	struct Registry { int x; }
+	struct RenderSystem { int y; }
+	fn void RenderSystem.update(&self, int renderer) {}
+
+	fn SystemType*? getSystem(Registry* self)<SystemType> { return null; }
+	`
+
+	assertResolvesUpdate := func(t *testing.T, expr string) {
+		t.Helper()
+		symbolOption := SearchUnderCursor_AccessPath(header + "\n\tfn void run(Registry* r) {\n\t\t" + expr + "\n\t}")
+		assert.True(t, symbolOption.IsSome(), "member not resolved for %q", expr)
+		fun, ok := symbolOption.Get().(*idx.Function)
+		assert.True(t, ok, "expected a function for %q", expr)
+		assert.Equal(t, "RenderSystem.update", fun.GetName())
+	}
+
+	t.Run("generic call resolved via type argument", func(t *testing.T) {
+		assertResolvesUpdate(t, `getSystem{RenderSystem}(r).up|||date(5);`)
+	})
+
+	// The exact shape reported in game.c3: generic call + optional pointer return
+	// + rethrow, then a member access on the concrete system.
+	t.Run("generic optional call with rethrow", func(t *testing.T) {
+		assertResolvesUpdate(t, `getSystem{RenderSystem}(r)!.up|||date(5);`)
+	})
+}
