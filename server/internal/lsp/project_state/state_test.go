@@ -13,6 +13,35 @@ import (
 	protocol "github.com/tliron/glsp/protocol_3_16"
 )
 
+// A speculative document state only indexes the edited document and relies on
+// its speculative base for every other document. This verifies a symbol declared
+// in another document is still resolvable through the speculative state, which is
+// what lets member/chain completion on incomplete code keep working while the
+// speculative index stays cheap to build.
+func TestBuildSpeculativeDocumentState_resolves_base_document_symbols(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+
+	lib := document.NewDocument("lib.c3", `module lib;
+struct Registry { int x; }`)
+	app := document.NewDocument("app.c3", `module app;
+import lib;
+fn void use(Registry* r) {}`)
+	s.RefreshDocumentIdentifiers(&lib, &p)
+	s.RefreshDocumentIdentifiers(&app, &p)
+
+	// Speculative overlay of the edited app.c3.
+	edited := document.NewDocument("app.c3", `module app;
+import lib;
+fn void use(Registry* r) { r. }`)
+	speculative := s.BuildSpeculativeDocumentState(&edited, &p)
+
+	// The struct lives in lib.c3, which the speculative state did not re-index;
+	// it must still resolve through the speculative base.
+	assert.Len(t, speculative.SearchByFQN("lib::Registry"), 1,
+		"base-document symbol must resolve through the speculative state")
+}
+
 func TestRefreshDocumentIdentifiers_should_clear_cached_stuff_test(t *testing.T) {
 
 	var logger commonlog.Logger
@@ -40,6 +69,58 @@ func TestRefreshDocumentIdentifiers_should_clear_cached_stuff_test(t *testing.T)
 
 	result = s.fqnIndex.Search("app::something_new.main")
 	assert.Equal(t, 1, len(result))
+}
+
+// Editing a document must update the fast FQN index incrementally: declarations
+// that were removed disappear, newly added ones appear, and untouched ones stay.
+// This guards the per-document re-index that replaced the whole-project rebuild.
+func TestRefreshDocumentIdentifiers_incremental_reindex_reflects_declaration_changes(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+
+	first := document.NewDocument("app.c3", `module app;
+struct Old { int x; }
+fn void keep() {}`)
+	s.RefreshDocumentIdentifiers(&first, &p)
+
+	assert.Len(t, s.SearchByFQN("app::Old"), 1, "Old should be indexed initially")
+	assert.Len(t, s.SearchByFQN("app::keep"), 1, "keep should be indexed initially")
+
+	// Remove Old, add New, keep keep().
+	second := document.NewDocument("app.c3", `module app;
+struct New { int y; }
+fn void keep() {}`)
+	s.RefreshDocumentIdentifiers(&second, &p)
+
+	assert.Len(t, s.SearchByFQN("app::Old"), 0, "removed struct must be dropped from the index")
+	assert.Len(t, s.SearchByFQN("app::New"), 1, "added struct must be indexed")
+	assert.Len(t, s.SearchByFQN("app::keep"), 1, "unchanged function must remain indexed")
+}
+
+// A second document contributing to the same logical module must remain indexed
+// when an unrelated document is refreshed (the incremental re-index only clears
+// the changed document's own entries).
+func TestRefreshDocumentIdentifiers_incremental_reindex_keeps_other_documents(t *testing.T) {
+	s := NewProjectState(commonlog.MockLogger{}, option.Some("dummy"), false)
+	p := parser.NewParser(commonlog.MockLogger{})
+
+	a := document.NewDocument("a.c3", `module app;
+fn void fromA() {}`)
+	b := document.NewDocument("b.c3", `module app;
+fn void fromB() {}`)
+	s.RefreshDocumentIdentifiers(&a, &p)
+	s.RefreshDocumentIdentifiers(&b, &p)
+
+	assert.Len(t, s.SearchByFQN("app::fromA"), 1)
+	assert.Len(t, s.SearchByFQN("app::fromB"), 1)
+
+	// Refresh only a.c3; b.c3's symbol must survive.
+	aEdited := document.NewDocument("a.c3", `module app;
+fn void fromA() { return; }`)
+	s.RefreshDocumentIdentifiers(&aEdited, &p)
+
+	assert.Len(t, s.SearchByFQN("app::fromA"), 1, "changed doc's symbol re-indexed")
+	assert.Len(t, s.SearchByFQN("app::fromB"), 1, "other doc's symbol must not be dropped")
 }
 
 func TestRefreshDocumentIdentifiers_indexes_bitstructs_by_fqn(t *testing.T) {

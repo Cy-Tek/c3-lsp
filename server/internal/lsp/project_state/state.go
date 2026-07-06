@@ -241,12 +241,30 @@ func (s *ProjectState) refreshDocumentIdentifiersLocked(doc *document.Document, 
 	// Store elements in the state
 	s.documents.Set(doc)
 	s.symbolsTable.Register(parsedModules, pendingTypes)
-	s.rebuildSymbolIndexesFromGraph()
+	// Re-index only the symbols owned by this document instead of rebuilding the
+	// entire project index (stdlib + every dependency) on each keystroke. Register
+	// only replaced this document's fragments, so every other module's index
+	// entries are still valid.
+	s.reindexDocumentSymbols(doc.URI)
 	if declarationSurfaceChanged {
 		s.usageIndex.MarkResolvedReferencesDirty()
 	}
 	s.usageIndex.ReplaceDocument(doc.URI, usage.CollectDocumentOccurrences(doc, parsedModules))
 	s.declarationSurfaces[doc.URI] = declarationSurface
+}
+
+// reindexDocumentSymbols refreshes the fast lookup indexes for a single
+// document's declarations: it clears the document's previous entries and
+// re-inserts its current fragment symbols. For code without duplicate top-level
+// declarations across files this is equivalent to rebuildSymbolIndexesFromGraph
+// but proportional to the edited document rather than the whole project.
+func (s *ProjectState) reindexDocumentSymbols(docId string) {
+	s.fqnIndex.ClearByTag(docId)
+	s.receiverMethodIndex.ClearByDocument(docId)
+
+	for _, module := range s.symbolsTable.ModuleGraph().FragmentsForDocument(docId) {
+		s.indexModuleSymbols(module)
+	}
 }
 
 // BuildSpeculativeDocumentState parses doc into an isolated, read-only project
@@ -280,7 +298,11 @@ func (s *ProjectState) BuildSpeculativeDocumentState(doc *document.Document, par
 		debugEnabled:        s.debugEnabled,
 	}
 	speculativeState.symbolsTable.Register(parsedModules, pendingTypes)
-	speculativeState.rebuildSymbolIndexesFromGraph()
+	// Only index the speculative document itself; SearchByFQN and
+	// SearchReceiverMethods fall back to speculativeBase for every other document,
+	// so rebuilding the whole project index here would be wasted work on a path
+	// that runs on each bare-dot completion.
+	speculativeState.reindexDocumentSymbols(doc.URI)
 
 	return speculativeState
 }

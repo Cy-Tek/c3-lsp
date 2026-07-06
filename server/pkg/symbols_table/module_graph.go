@@ -44,6 +44,7 @@ func (g *ModuleGraph) ReplaceDocument(docId string, unitModules UnitModules) {
 			g.nodes[moduleName] = node
 		}
 		node.fragmentsByID[fragmentID] = module
+		node.invalidateSurface()
 		fragments[fragmentID] = module
 	}
 
@@ -61,6 +62,7 @@ func (g *ModuleGraph) DeleteDocument(docId string) {
 			continue
 		}
 		delete(node.fragmentsByID, module.GetModuleDeclarationID())
+		node.invalidateSurface()
 		if len(node.fragmentsByID) == 0 {
 			delete(g.nodes, moduleName)
 		}
@@ -87,12 +89,31 @@ func (g *ModuleGraph) RenameDocument(oldDocId string, newDocId string) {
 		}
 		delete(node.fragmentsByID, oldFragmentID)
 		node.fragmentsByID[module.GetModuleDeclarationID()] = module
+		node.invalidateSurface()
 	}
 }
 
 // Get returns the graph node for moduleName, if one exists.
 func (g *ModuleGraph) Get(moduleName string) *ModuleNode {
 	return g.nodes[moduleName]
+}
+
+// FragmentsForDocument returns the parser module fragments contributed by docId.
+//
+// The returned modules are the raw per-document fragments (their child symbols
+// are the same pointers exposed through the merged surfaces), which lets callers
+// re-index a single document's declarations without rebuilding every module.
+func (g *ModuleGraph) FragmentsForDocument(docId string) []*symbols.Module {
+	fragments := g.docToFragments[docId]
+	if len(fragments) == 0 {
+		return nil
+	}
+
+	modules := make([]*symbols.Module, 0, len(fragments))
+	for _, module := range fragments {
+		modules = append(modules, module)
+	}
+	return modules
 }
 
 // Modules returns one canonical surface per logical module in deterministic
@@ -131,6 +152,11 @@ func (g *ModuleGraph) Clone() *ModuleGraph {
 			node := clone.nodes[moduleName]
 			if node == nil {
 				node = newModuleNode(moduleName)
+				// The clone shares fragment pointers, so the source node's memoized
+				// surface is valid for the clone too. Carrying it over keeps
+				// speculative completion states (which clone the whole graph on every
+				// bare-dot request) from rebuilding every unchanged module surface.
+				node.cachedSurface = g.nodes[moduleName].cachedSurface
 				clone.nodes[moduleName] = node
 			}
 			node.fragmentsByID[fragmentID] = module
@@ -146,6 +172,17 @@ func (g *ModuleGraph) Clone() *ModuleGraph {
 type ModuleNode struct {
 	name          string
 	fragmentsByID map[string]*symbols.Module
+	// cachedSurface memoizes the deterministic (preferredDoc == "") merged
+	// surface. Rebuilding every module surface on each keystroke is the dominant
+	// per-change cost, and a module's surface only changes when one of its own
+	// fragments changes, so the cache is invalidated exactly then.
+	cachedSurface *symbols.Module
+}
+
+// invalidateSurface drops the memoized surface after this node's fragments
+// change so the next reader rebuilds from the current fragments.
+func (n *ModuleNode) invalidateSurface() {
+	n.cachedSurface = nil
 }
 
 // newModuleNode creates the in-memory graph node for one logical module name.
@@ -170,9 +207,25 @@ func (n *ModuleNode) Surface() *symbols.Module {
 // dominant for editor-facing features while preserving deterministic fallback
 // order for global indexes.
 func (n *ModuleNode) SurfaceForDocument(preferredDoc string) *symbols.Module {
+	// The default surface is read-only for index/type-resolution callers and is
+	// rebuilt only when this node's fragments change, so it is safe to memoize.
+	// A preferred-document request only reorders fragments when that document
+	// actually contributes one to this module; otherwise the fragment order — and
+	// therefore the surface — is identical to the default, so the cache is reused.
+	// This keeps completion's per-module scope scan (which passes the current
+	// document as preferredDoc) off the rebuild path for every unrelated module.
+	useCache := preferredDoc == "" || !n.hasFragmentFromDocument(preferredDoc)
+	if useCache && n.cachedSurface != nil {
+		return n.cachedSurface
+	}
+
 	fragmentIDs := n.orderedFragmentIds(preferredDoc)
 	if len(fragmentIDs) == 0 {
-		return symbols.NewModule(n.name, "", symbols.Range{}, symbols.Range{})
+		empty := symbols.NewModule(n.name, "", symbols.Range{}, symbols.Range{})
+		if useCache {
+			n.cachedSurface = empty
+		}
+		return empty
 	}
 
 	first := n.fragmentsByID[fragmentIDs[0]]
@@ -283,7 +336,23 @@ func (n *ModuleNode) SurfaceForDocument(preferredDoc string) *symbols.Module {
 		}
 	}
 
+	if useCache {
+		n.cachedSurface = surface
+	}
+
 	return surface
+}
+
+// hasFragmentFromDocument reports whether docId contributes a fragment to this
+// module node. It is used to decide whether a preferred-document surface differs
+// from the memoized default surface.
+func (n *ModuleNode) hasFragmentFromDocument(docId string) bool {
+	for _, module := range n.fragmentsByID {
+		if module.GetDocumentURI() == docId {
+			return true
+		}
+	}
+	return false
 }
 
 // orderedFragmentIds returns the deterministic fragment order used for surface
