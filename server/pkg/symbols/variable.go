@@ -60,11 +60,29 @@ type OptionalFlowInfo struct {
 	SourceRange Range
 }
 
+// CompileTimeTypeInfo records a local compile-time variable whose value is a
+// type rather than a runtime value.
+//
+// Macro bodies can derive type values with builtins such as `$Typefrom(...)`.
+// The parser can recognize that syntactic shape without evaluating the macro.
+// Search uses this marker to offer the broad `Type::...` reflection surface for
+// variables such as `$Type`, while still avoiding kind-specific properties that
+// require knowing the concrete enum, struct, or numeric type.
+type CompileTimeTypeInfo struct {
+	// SourceExpression is the initializer expression that produced the type
+	// value, for example `$Typefrom($component_type.linked_type)`.
+	SourceExpression string
+
+	// SourceRange is the source range occupied by SourceExpression.
+	SourceRange Range
+}
+
 type Variable struct {
-	Type         Type
-	Arg          ArgInfo
-	Foreach      option.Option[ForeachInfo]
-	OptionalFlow option.Option[OptionalFlowInfo]
+	Type            Type
+	Arg             ArgInfo
+	Foreach         option.Option[ForeachInfo]
+	OptionalFlow    option.Option[OptionalFlowInfo]
+	CompileTimeType option.Option[CompileTimeTypeInfo]
 	BaseIndexable
 }
 
@@ -109,6 +127,20 @@ func NewOptionalFlowVariable(name string, variableType Type, optionalFlowInfo Op
 	return variable
 }
 
+// NewCompileTimeTypeVariable creates a local variable whose compile-time value
+// is known to be a type.
+//
+// The concrete referenced type may still be unknown to the LSP because macro
+// evaluation happens in the compiler, so variableType can remain a placeholder.
+// The CompileTimeType metadata gives completion and navigation code a precise
+// way to distinguish `$Type::` reflection from ordinary variable lookup.
+func NewCompileTimeTypeVariable(name string, variableType Type, compileTimeTypeInfo CompileTimeTypeInfo, module string, docId string, idRange Range, docRange Range) Variable {
+	variable := NewVariable(name, variableType, module, docId, idRange, docRange)
+	variable.CompileTimeType = option.Some(compileTimeTypeInfo)
+
+	return variable
+}
+
 func NewConstant(name string, variableType Type, module string, docId string, idRange Range, docRange Range) Variable {
 	return Variable{
 		Type: variableType,
@@ -146,6 +178,17 @@ func (v *Variable) HasOptionalFlowInfo() bool {
 // GetOptionalFlowInfo returns metadata for optional-flow-introduced locals.
 func (v *Variable) GetOptionalFlowInfo() option.Option[OptionalFlowInfo] {
 	return v.OptionalFlow
+}
+
+// HasCompileTimeTypeInfo reports whether this variable is known to hold a
+// compile-time type value.
+func (v *Variable) HasCompileTimeTypeInfo() bool {
+	return v.CompileTimeType.IsSome()
+}
+
+// GetCompileTimeTypeInfo returns metadata for compile-time type-valued locals.
+func (v *Variable) GetCompileTimeTypeInfo() option.Option[CompileTimeTypeInfo] {
+	return v.CompileTimeType
 }
 
 func (v *Variable) SetArgInfo(arg ArgInfo) {

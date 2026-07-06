@@ -9,18 +9,22 @@ import (
 // member surfaces which do not have a normal declaration in the workspace.
 //
 // C3 exposes `len` on strings and native collection-like values as a semantic
-// property. The LSP still needs a symbol for hover and completion, but go-to
-// definition should not pretend there is a concrete source location, so the
-// generated members are marked as source-less.
+// property, and its stdlib can define receiver methods directly on primitive
+// scalars such as `int`. The LSP still needs a symbol for hover and completion,
+// but go-to definition should not pretend there is a concrete source location,
+// so the generated members are marked as source-less.
 func syntheticInspectableTypeFor(valueType symbols.Type, docId string) option.Option[symbols.Indexable] {
 	if valueType.GetName() == "any" {
 		return syntheticAnyType(valueType.GetModule(), docId)
 	}
-	if !typeHasBuiltinLen(valueType) {
-		return option.None[symbols.Indexable]()
+	if typeHasBuiltinLen(valueType) {
+		return syntheticInspectableType(valueType.GetName(), valueType.GetModule(), docId, syntheticBuiltinMembersForType(valueType, valueType.GetModule(), docId))
+	}
+	if typeHasPrimitiveReceiverSurface(valueType) {
+		return syntheticInspectableType(valueType.GetName(), "", docId, nil)
 	}
 
-	return syntheticInspectableType(valueType.GetName(), valueType.GetModule(), docId)
+	return option.None[symbols.Indexable]()
 }
 
 // syntheticInspectableTypeForIndexable returns source-less built-in members for
@@ -31,19 +35,28 @@ func syntheticInspectableTypeForIndexable(indexable symbols.Indexable, docId str
 		return option.None[symbols.Indexable]()
 	}
 
-	return syntheticInspectableType(indexable.GetName(), indexable.GetModuleString(), docId)
+	return syntheticInspectableType(indexable.GetName(), indexable.GetModuleString(), docId, syntheticMembersForIndexable(indexable, docId))
+}
+
+// syntheticMembersForIndexable returns compiler-provided members for an indexed
+// alias or declaration while preserving resolved native collection component
+// surfaces when the indexed declaration resolves to a fixed vector.
+func syntheticMembersForIndexable(indexable symbols.Indexable, docId string) []*symbols.StructMember {
+	if def, ok := indexable.(*symbols.Def); ok && def.ResolvesToType() {
+		return syntheticBuiltinMembersForType(*def.ResolvedType(), indexable.GetModuleString(), docId)
+	}
+
+	return []*symbols.StructMember{syntheticBuiltinMemberPtr(syntheticLenMember(indexable.GetModuleString(), docId))}
 }
 
 // syntheticInspectableType constructs the source-less container used when the
 // compiler exposes members on a type but the project index has no source-backed
 // declaration to return for those members.
-func syntheticInspectableType(name string, module string, docId string) option.Option[symbols.Indexable] {
-	member := syntheticLenMember(module, docId)
-
+func syntheticInspectableType(name string, module string, docId string, members []*symbols.StructMember) option.Option[symbols.Indexable] {
 	strukt := symbols.NewStruct(
 		name,
 		[]string{},
-		[]*symbols.StructMember{&member},
+		members,
 		module,
 		docId,
 		symbols.NewRange(0, 0, 0, 0),
@@ -52,6 +65,46 @@ func syntheticInspectableType(name string, module string, docId string) option.O
 	strukt.BaseIndexable.HasSourceCode_ = false
 
 	return option.Some[symbols.Indexable](&strukt)
+}
+
+// syntheticBuiltinMembersForType returns compiler-provided members for built-in
+// semantic type surfaces. C3 native collection-like values always expose `len`;
+// fixed-size native vectors also expose named component fields up to `xyzw`.
+func syntheticBuiltinMembersForType(valueType symbols.Type, module string, docId string) []*symbols.StructMember {
+	members := []*symbols.StructMember{syntheticBuiltinMemberPtr(syntheticLenMember(module, docId))}
+	members = append(members, syntheticNativeVectorComponentMembers(valueType, module, docId)...)
+	return members
+}
+
+// syntheticNativeVectorComponentMembers models the fixed-vector component
+// fields C3 exposes for native vector values such as `double[<3>]`.
+func syntheticNativeVectorComponentMembers(valueType symbols.Type, module string, docId string) []*symbols.StructMember {
+	collectionSize := valueType.GetCollectionSize()
+	if !valueType.IsCollection() || collectionSize.IsNone() {
+		return nil
+	}
+
+	componentNames := []string{"x", "y", "z", "w"}
+	componentCount := collectionSize.Get()
+	if componentCount > len(componentNames) {
+		componentCount = len(componentNames)
+	}
+	if componentCount <= 0 {
+		return nil
+	}
+
+	componentType := valueType.CollectionElementType()
+	members := make([]*symbols.StructMember, 0, componentCount)
+	for _, name := range componentNames[:componentCount] {
+		members = append(members, syntheticBuiltinMemberPtr(syntheticBuiltinMember(name, componentType, module, docId)))
+	}
+	return members
+}
+
+// syntheticBuiltinMemberPtr returns a pointer to member for compact synthetic
+// member construction while keeping each caller-owned value distinct.
+func syntheticBuiltinMemberPtr(member symbols.StructMember) *symbols.StructMember {
+	return &member
 }
 
 // syntheticLenMember returns the source-less `usz len` member used by built-in
@@ -125,4 +178,41 @@ func indexableHasBuiltinLen(indexable symbols.Indexable) bool {
 // compiler-provided surfaces.
 func typeHasBuiltinLen(valueType symbols.Type) bool {
 	return valueType.GetName() == "String" || valueType.IsCollection()
+}
+
+// typeHasPrimitiveReceiverSurface reports whether valueType is a declarationless
+// scalar primitive that can still have receiver methods declared in imported C3
+// library modules.
+func typeHasPrimitiveReceiverSurface(valueType symbols.Type) bool {
+	if !valueType.IsBaseTypeLanguage() || valueType.IsPointer() || valueType.IsCollection() || valueType.IsOptional() {
+		return false
+	}
+
+	_, ok := primitiveReceiverSurfaceTypes[valueType.GetName()]
+	return ok
+}
+
+// primitiveReceiverSurfaceTypes lists scalar base-language values that may have
+// receiver methods but no ordinary source declaration for completion to inspect.
+var primitiveReceiverSurfaceTypes = map[string]struct{}{
+	"bool":     {},
+	"char":     {},
+	"ichar":    {},
+	"short":    {},
+	"ushort":   {},
+	"int":      {},
+	"uint":     {},
+	"long":     {},
+	"ulong":    {},
+	"int128":   {},
+	"uint128":  {},
+	"isz":      {},
+	"usz":      {},
+	"sz":       {},
+	"iptr":     {},
+	"uptr":     {},
+	"float":    {},
+	"double":   {},
+	"float16":  {},
+	"float128": {},
 }

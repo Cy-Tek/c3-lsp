@@ -313,6 +313,12 @@ func (p *Parser) localDeclarationNodeToVariables(node *sitter.Node, currentModul
 	switch node.Type() {
 	case "declaration":
 		return p.variableDeclarationNodeToVariable(node, currentModule, docId, sourceCode)
+	case "var_declaration":
+		variable := p.varDeclarationNodeToVariable(node, currentModule, docId, sourceCode)
+		if variable == nil {
+			return nil
+		}
+		return []*idx.Variable{variable}
 	case "const_declaration":
 		constant := p.nodeToConstant(node, currentModule, docId, sourceCode)
 		return []*idx.Variable{&constant}
