@@ -761,7 +761,9 @@ func convert_function_signature(node *sitter.Node, sourceCode []byte) FunctionSi
 func convert_function_parameter(argNode *sitter.Node, methodIdentifier option.Option[Identifier], sourceCode []byte) FunctionParameter {
 	var identifier Identifier
 	var argType TypeInfo
+	var identifierNode *sitter.Node
 	ampersandFound := false
+	explicitTypeFound := false
 
 	for i := 0; i < int(argNode.ChildCount()); i++ {
 		n := argNode.Child(int(i))
@@ -772,28 +774,35 @@ func convert_function_parameter(argNode *sitter.Node, methodIdentifier option.Op
 
 		case "type":
 			argType = typeNodeToType(n, sourceCode)
+			explicitTypeFound = true
 		case "ident":
+			identifierNode = n
 			identifier = NewIdentifierBuilder().
 				WithName(n.Content(sourceCode)).
 				WithSitterPos(n).
 				Build()
+		}
+	}
 
-			// When detecting a self, the type is the Struct type
-			if identifier.Name == "self" && methodIdentifier.IsSome() {
-				pointer := uint(0)
-				if ampersandFound {
-					pointer = 1
-				}
+	// A method's receiver is its first parameter in a shorthand form (`self`,
+	// `&self`, `g`, `&g`); its type is the method's type, made a pointer for the
+	// `&` form. C3 allows any receiver name, and every non-receiver method
+	// parameter is explicitly typed, so a method parameter with a plain name and
+	// no explicit type is the receiver regardless of what it is called.
+	isPlainName := identifier.Name != "" && !strings.HasPrefix(identifier.Name, "$") && !strings.HasPrefix(identifier.Name, "#")
+	if methodIdentifier.IsSome() && !explicitTypeFound && isPlainName {
+		pointer := uint(0)
+		if ampersandFound {
+			pointer = 1
+		}
 
-				argType = TypeInfo{
-					Identifier: NewIdentifierBuilder().
-						WithName(methodIdentifier.Get().Name).
-						WithSitterPos(n).
-						Build(),
-					Pointer:     pointer,
-					ASTNodeBase: NewBaseNodeBuilder().WithSitterPos(argNode).Build(),
-				}
-			}
+		argType = TypeInfo{
+			Identifier: NewIdentifierBuilder().
+				WithName(methodIdentifier.Get().Name).
+				WithSitterPos(identifierNode).
+				Build(),
+			Pointer:     pointer,
+			ASTNodeBase: NewBaseNodeBuilder().WithSitterPos(argNode).Build(),
 		}
 	}
 

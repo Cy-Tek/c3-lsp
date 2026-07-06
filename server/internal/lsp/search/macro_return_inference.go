@@ -534,7 +534,10 @@ func macroCallSubstitutions(callee *symbols.Function, arguments []string) map[st
 	substitutions := map[string]string{}
 	argumentIds := callee.ArgumentIds()
 	parameterOffset := 0
-	if callee.GetTypeIdentifier() != "" && len(argumentIds) > 0 && argumentIds[0] == "self" {
+	// A method/macro's first parameter is its receiver and is not part of the
+	// forwarded compile-time arguments. The receiver may be named anything, not
+	// just `self`, so skip it whenever the callee is a method.
+	if callee.GetTypeIdentifier() != "" && len(argumentIds) > 0 {
 		parameterOffset = 1
 	}
 

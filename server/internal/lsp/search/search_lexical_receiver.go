@@ -61,10 +61,8 @@ func lexicalReceiverTypeExpressionForBareAccess(doc *document.Document, cursorPo
 	}
 
 	beforeCursor := doc.SourceCode.Text[:cursorOffset]
-	if receiver == "self" {
-		if receiverType := lexicalSelfReceiverTypeForBareAccess(beforeCursor); receiverType.IsSome() {
-			return receiverType
-		}
+	if receiverType := lexicalMethodReceiverTypeForBareAccess(beforeCursor, receiver); receiverType.IsSome() {
+		return receiverType
 	}
 
 	declarationPattern := lexicalDeclarationPattern(receiver)
@@ -273,7 +271,9 @@ func lexicalTypeExpressionIsDeclarationType(typeExpr string) bool {
 }
 
 // lexicalTypeFromExpression parses the small type-expression subset recognized
-// by lexicalReceiverTypeExpressionForBareAccess.
+// by lexicalReceiverTypeExpressionForBareAccess. It marks declarationless
+// primitive receiver types as base-language types so built-in synthetic receiver
+// shells can be used when no indexed declaration exists.
 func lexicalTypeFromExpression(typeExpr string) option.Option[symbols.Type] {
 	typeExpr = strings.TrimSpace(typeExpr)
 	if typeExpr == "" {
@@ -303,16 +303,21 @@ func lexicalTypeFromExpression(typeExpr string) option.Option[symbols.Type] {
 		typeName = typeName[lastSep+2:]
 	}
 
+	baseTypeLanguage := false
+	if moduleName == "" {
+		_, baseTypeLanguage = primitiveReceiverSurfaceTypes[typeName]
+	}
+
 	genericArguments := lexicalGenericArgumentsFromExpression(typeExpr)
 	if len(genericArguments) > 0 {
-		return option.Some(symbols.NewTypeWithGeneric(false, optional, typeName, pointerCount, genericArguments, moduleName))
+		return option.Some(symbols.NewTypeWithGeneric(baseTypeLanguage, optional, typeName, pointerCount, genericArguments, moduleName))
 	}
 
 	if optional {
-		return option.Some(symbols.NewOptionalType(false, typeName, pointerCount, false, false, option.None[int](), moduleName))
+		return option.Some(symbols.NewOptionalType(baseTypeLanguage, typeName, pointerCount, false, false, option.None[int](), moduleName))
 	}
 
-	return option.Some(symbols.NewType(false, typeName, pointerCount, false, false, option.None[int](), moduleName))
+	return option.Some(symbols.NewType(baseTypeLanguage, typeName, pointerCount, false, false, option.None[int](), moduleName))
 }
 
 // lexicalGenericArgumentsFromExpression extracts comma-separated generic
@@ -341,15 +346,27 @@ func lexicalGenericArgumentsFromExpression(typeExpr string) []symbols.Type {
 // method declaration before a bare `self.` completion. Method parameters may be
 // written as `&self`, so there is no local `Type self` declaration for the
 // ordinary lexical declaration scan to find; the type lives in `Type.method`.
-func lexicalSelfReceiverTypeForBareAccess(beforeCursor string) option.Option[string] {
-	methodPattern := regexp.MustCompile(`(?ms)(?:^|\n)\s*(?:fn|macro)\s+[^{;\n]*?([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*[\*\?])*)\s*\.\s*[@$#]?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*(?:&\s*)?self(?:\s*[,)]|$)`)
+// lexicalMethodReceiverTypeForBareAccess recovers the receiver type of the
+// enclosing method when the receiver is used in an incomplete member access.
+//
+// C3 does not require the receiver to be named `self`, so receiverName is
+// matched as the method's first parameter in a shorthand form (`self`, `&self`,
+// `g`, `&g`). The match is anchored immediately after the parameter `(` so an
+// explicit-typed later parameter that happens to share the name is not mistaken
+// for the receiver; those are recovered from their own declaration instead.
+func lexicalMethodReceiverTypeForBareAccess(beforeCursor string, receiverName string) option.Option[string] {
+	if receiverName == "" {
+		return option.None[string]()
+	}
+
+	methodPattern := regexp.MustCompile(`(?ms)(?:^|\n)\s*(?:fn|macro)\s+[^{;\n]*?([A-Za-z_$][A-Za-z0-9_$]*(?:::[A-Za-z_$][A-Za-z0-9_$]*)?(?:\s*[\*\?])*)\s*\.\s*[@$#]?[A-Za-z_$][A-Za-z0-9_$]*\s*\(\s*(?:&\s*)?` + regexp.QuoteMeta(receiverName) + `(?:\s*[,)]|$)`)
 	matches := methodPattern.FindAllStringSubmatch(beforeCursor, -1)
 	if len(matches) == 0 {
 		return option.None[string]()
 	}
 
 	typeName := strings.TrimSpace(matches[len(matches)-1][1])
-	typeName = strings.TrimRight(typeName, "*?")
+	typeName = strings.TrimSpace(strings.TrimRight(typeName, "*?"))
 	if typeName == "" {
 		return option.None[string]()
 	}
@@ -358,12 +375,14 @@ func lexicalSelfReceiverTypeForBareAccess(beforeCursor string) option.Option[str
 }
 
 // lexicalReceiverIndexableForAccess resolves a simple textual receiver type into
-// the indexed type declaration used by member/method completion.
+// the indexed or synthetic type declaration used by member/method completion.
 //
 // It is intentionally used only when parser-backed lookup is fragile or has
 // failed for an incomplete access expression. That keeps normal completion
 // behavior parser-driven while giving `receiver.` and `receiver.prefix`
 // completion states a cheap rescue path before returning fallback suggestions.
+// Declarationless scalar primitives such as `double` are resolved to synthetic
+// shells so imported receiver methods can still be queried.
 func (s *Search) lexicalReceiverIndexableForAccess(
 	doc *document.Document,
 	cursorPos symbols.Position,
@@ -389,6 +408,12 @@ func (s *Search) lexicalReceiverIndexableForAccess(
 		matches := state.SearchByFQN(fqn)
 		if len(matches) > 0 {
 			return option.Some(resolveLexicalReceiverAlias(matches[0], state))
+		}
+	}
+
+	if semanticType := lexicalReceiverSemanticTypeForBareAccess(doc, cursorPos, receiver); semanticType.IsSome() {
+		if synthetic := syntheticInspectableTypeFor(semanticType.Get(), doc.URI); synthetic.IsSome() {
+			return synthetic
 		}
 	}
 
@@ -441,7 +466,8 @@ func (s *Search) lexicalAccessPathIndexableForAccess(
 	symbolsHierarchy := []symbols.Indexable{&receiverValue, current.Get()}
 	indexable := current.Get()
 
-	for _, segment := range accessPath[1:] {
+	segments := accessPath[1:]
+	for segmentIndex, segment := range segments {
 		var next option.Option[symbols.Indexable]
 		if segment.Text() == "[]" {
 			next = s.indexedAccessElementValue(indexable, segment, doc.URI, state, symbolsHierarchy)
@@ -454,6 +480,11 @@ func (s *Search) lexicalAccessPathIndexableForAccess(
 
 		indexable = next.Get()
 		symbolsHierarchy = appendResolutionContext(symbolsHierarchy, indexable)
+		if segmentIndex == len(segments)-1 {
+			if alias := nativeCollectionAliasForLexicalMember(indexable, state); alias.IsSome() {
+				return alias
+			}
+		}
 		if resolved := s.resolveLexicalAccessIndexable(indexable, doc.URI, moduleName, state, symbolsHierarchy); resolved.IsSome() {
 			indexable = resolved.Get()
 			symbolsHierarchy = appendResolutionContext(symbolsHierarchy, indexable)
@@ -461,6 +492,33 @@ func (s *Search) lexicalAccessPathIndexableForAccess(
 	}
 
 	return option.Some(indexable)
+}
+
+// nativeCollectionAliasForLexicalMember preserves the alias declaration for the
+// final receiver in a lexical access chain when that member's type is an alias
+// to a native collection such as `Vec3 = double[<3>]`.
+//
+// The alias carries receiver methods declared as `Vec3.method`, and its
+// resolved native collection shape carries stdlib wildcard methods such as
+// `double[<*>].normalize`. Returning the alias at the completion receiver lets
+// the normal member-completion path contribute both surfaces.
+func nativeCollectionAliasForLexicalMember(indexable symbols.Indexable, state *l.ProjectState) option.Option[symbols.Indexable] {
+	member, ok := indexable.(*symbols.StructMember)
+	if !ok || member.GetType() == nil {
+		return option.None[symbols.Indexable]()
+	}
+
+	for _, match := range state.SearchByFQN(member.GetType().GetFullQualifiedName()) {
+		definition, ok := match.(*symbols.Def)
+		if !ok || !definition.ResolvesToType() {
+			continue
+		}
+		if definition.ResolvedType().IsCollection() {
+			return option.Some[symbols.Indexable](definition)
+		}
+	}
+
+	return option.None[symbols.Indexable]()
 }
 
 // lexicalTypeDeclaration finds the indexed declaration for a lexical type while
@@ -480,6 +538,10 @@ func (s *Search) lexicalTypeDeclaration(receiverType symbols.Type, docId string,
 		if len(matches) > 0 {
 			return option.Some(resolveLexicalReceiverAlias(matches[0], state))
 		}
+	}
+
+	if synthetic := syntheticInspectableTypeFor(receiverType, docId); synthetic.IsSome() {
+		return synthetic
 	}
 
 	return option.None[symbols.Indexable]()
@@ -541,7 +603,7 @@ func (s *Search) resolveLexicalAccessIndexable(
 			return option.Some(indexable)
 		}
 
-		resolved := s.resolve(indexable, docId, moduleName, state, symbolsHierarchy, FindDebugger{})
+		resolved := s.resolve(indexable, docId, moduleName, state, symbolsHierarchy, sourcecode.Word{}, FindDebugger{})
 		if resolved == nil {
 			return option.None[symbols.Indexable]()
 		}
