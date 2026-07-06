@@ -20,10 +20,26 @@ type Function struct {
 	returnType     Type
 	argumentIds    []string // Used to list which variables are defined in function signature. They are fully defined in Variables
 	typeIdentifier string
+	// genericParameters holds the compile-time type parameter names of a generic
+	// function, e.g. `SystemType` in `fn SystemType*? getSystem(...)<SystemType>`.
+	// They are matched positionally against the `{...}` arguments at a call site.
+	genericParameters []string
 
 	Variables map[string]*Variable
 
 	BaseIndexable
+}
+
+// SetGenericParameters records the generic type parameter names declared in a
+// function's `<...>` list.
+func (f *Function) SetGenericParameters(params []string) {
+	f.genericParameters = params
+}
+
+// GenericParameters returns the generic type parameter names declared by the
+// function, or nil for a non-generic function.
+func (f *Function) GenericParameters() []string {
+	return f.genericParameters
 }
 
 func NewFunction(name string, returnType Type, argumentIds []string, module string, docId string, idRange Range, docRange Range) Function {

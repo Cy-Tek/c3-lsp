@@ -61,10 +61,14 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 	ignoreSymbol := false
 	insideParenthesis := 0
 	insideIndex := 0
+	insideBraces := 0
 
 	wb := NewWordBuilderE()
 	var accessPath []Word
 	var modulePath []Word
+	// Generic call arguments (`{RenderSystem}`) are scanned before the identifier
+	// they belong to, so hold them until that identifier token is captured.
+	var pendingGenericArgs []string
 
 	for {
 		if index < 0 {
@@ -85,18 +89,28 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 
 		// Just ignore content inside parenthesis
 		if symbolPattern.MatchString(symbol) {
-			if gettingAccess && insideParenthesis == 0 && insideIndex == 0 /*!ignoreSymbol*/ {
+			if gettingAccess && insideBraces > 0 && insideParenthesis == 0 && insideIndex == 0 {
+				// Inside a generic call argument list `{...}`: collect the type name
+				// so it can be attached to the identifier that owns the braces.
+				pendingGenericArgs = append([]string{symbol}, pendingGenericArgs...)
+			} else if gettingAccess && insideParenthesis == 0 && insideIndex == 0 && insideBraces == 0 /*!ignoreSymbol*/ {
 				accessPath = append([]Word{{
-					text:      symbol,
-					textRange: posRange,
+					text:             symbol,
+					textRange:        posRange,
+					genericArguments: pendingGenericArgs,
 				}}, accessPath...)
-			} else if gettingModule && insideParenthesis == 0 && insideIndex == 0 /*!ignoreSymbol*/ {
+				pendingGenericArgs = nil
+			} else if gettingModule && insideParenthesis == 0 && insideIndex == 0 && insideBraces == 0 /*!ignoreSymbol*/ {
 				modulePath = append([]Word{{
 					text:      symbol,
 					textRange: posRange,
 				}}, modulePath...)
 			} else if !ignoreSymbol {
 				wb.WithText(symbol, posRange)
+				if len(pendingGenericArgs) > 0 {
+					wb.WithGenericArguments(pendingGenericArgs)
+					pendingGenericArgs = nil
+				}
 				baseFound = true
 			}
 			index = limits.start - 1
@@ -152,7 +166,22 @@ func (s SourceCode) SymbolInPosition(cursorPosition symbols.Position, docModules
 			} else if gettingAccess && symbol == ")" {
 				ignoreSymbol = true
 				insideParenthesis++
-			} else if insideParenthesis > 0 || insideIndex > 0 {
+			} else if gettingAccess && symbol == "}" {
+				// Generic call arguments such as `getSystem{RenderSystem}(...)`.
+				// Skip their contents like a parenthesized argument list so the
+				// receiver identifier before the braces is still captured.
+				ignoreSymbol = true
+				insideBraces++
+			} else if gettingAccess && symbol == "{" && insideBraces > 0 {
+				insideBraces--
+				if insideBraces == 0 && insideParenthesis == 0 && insideIndex == 0 {
+					ignoreSymbol = false
+				}
+			} else if gettingAccess && symbol == "!" && insideParenthesis == 0 && insideIndex == 0 && insideBraces == 0 {
+				// Rethrow / force-unwrap operator (`!` or `!!`) between a call and a
+				// member access, e.g. `getSystem{T}(r)!.update()`. It does not change
+				// the receiver being accessed, so skip it and keep scanning.
+			} else if insideParenthesis > 0 || insideIndex > 0 || insideBraces > 0 {
 
 			} else {
 				// End

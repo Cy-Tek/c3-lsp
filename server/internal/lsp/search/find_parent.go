@@ -226,7 +226,7 @@ func (s *Search) findInParentSymbols(searchParams search_params.SearchParams, pr
 
 			if isDistinct || !isInspectable(elm) {
 				symbolsHierarchy = appendResolutionContext(symbolsHierarchy, elm)
-				elm = s.resolve(elm, docId.Get(), searchParams.ModuleInCursor(), projState, symbolsHierarchy, debugger)
+				elm = s.resolve(elm, docId.Get(), searchParams.ModuleInCursor(), projState, symbolsHierarchy, state.CurrentWord(), debugger)
 				if elm == nil {
 					return NewSearchResultEmptyWithTraversedModules(result.traversedModules)
 				}
@@ -732,7 +732,7 @@ func appendResolutionContext(hierarchy []symbols.Indexable, elm symbols.Indexabl
 	return append(hierarchy, elm)
 }
 
-func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string, projState *project_state.ProjectState, symbolsHierarchy []symbols.Indexable, debugger FindDebugger) symbols.Indexable {
+func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string, projState *project_state.ProjectState, symbolsHierarchy []symbols.Indexable, callWord sourcecode.Word, debugger FindDebugger) symbols.Indexable {
 	var symbol sourcecode.Word
 	var unresolvedType option.Option[symbols.Type]
 	switch elm.(type) {
@@ -780,6 +780,9 @@ func (l *Search) resolve(elm symbols.Indexable, docId string, moduleName string,
 			}
 		}
 		_type = l.resolveType(_type, symbolsHierarchy, projState)
+		if substituted := substituteFunctionGenericReturnType(_type, fun, callWord); substituted.IsSome() {
+			_type = substituted.Get()
+		}
 
 		unresolvedType = option.Some(_type)
 		symbol = sourcecode.NewWord(_type.GetName(), fun.GetIdRange())
@@ -1005,6 +1008,34 @@ func isIdentifierByte(b byte) bool {
 		b == '_'
 }
 
+// substituteFunctionGenericReturnType replaces a free generic function's return
+// type with the concrete type argument supplied at the call site.
+//
+// A call such as `getSystem{RenderSystem}(r)` invokes
+// `fn SystemType*? getSystem(Registry* self)<SystemType>`. The declared return
+// type names the generic parameter `SystemType`, which is matched positionally
+// against the `{RenderSystem}` argument carried on callWord to produce
+// `RenderSystem*?`. The pointer/optional/collection shape of the declaration is
+// preserved via WithDerivedShapeFrom.
+func substituteFunctionGenericReturnType(returnType symbols.Type, fun *symbols.Function, callWord sourcecode.Word) option.Option[symbols.Type] {
+	genericParameters := fun.GenericParameters()
+	genericArguments := callWord.GenericArguments()
+	if len(genericParameters) == 0 || len(genericArguments) == 0 {
+		return option.None[symbols.Type]()
+	}
+
+	for index, parameter := range genericParameters {
+		if parameter != returnType.GetName() || index >= len(genericArguments) {
+			continue
+		}
+
+		concrete := symbols.NewTypeFromString(genericArguments[index], fun.GetModuleString())
+		return option.Some(concrete.WithDerivedShapeFrom(returnType))
+	}
+
+	return option.None[symbols.Type]()
+}
+
 func (l *Search) resolveType(_type symbols.Type, hierarchySymbols []symbols.Indexable, projState *project_state.ProjectState) symbols.Type {
 	if !_type.IsGenericArgument() {
 		return _type
@@ -1084,6 +1115,12 @@ func (s FindParentState) GetNextSymbol() sourcecode.Word {
 
 func (s FindParentState) CurrentStep() int {
 	return s.currentStep
+}
+
+// CurrentWord returns the access-path token currently being resolved. It carries
+// call-site details such as generic arguments (`getSystem{RenderSystem}`).
+func (s FindParentState) CurrentWord() sourcecode.Word {
+	return s.accessPath[s.currentStep]
 }
 
 func (s *FindParentState) Advance() {

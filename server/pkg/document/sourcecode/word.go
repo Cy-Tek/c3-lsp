@@ -17,6 +17,15 @@ type Word struct {
 	resolvedModulePath []string // Real full module path. This is to support cases like
 	// import std::io; io::printf();
 	// Where only the last part of the module path is used in the document.
+
+	// genericArguments holds the type names passed to a generic call at this
+	// token, e.g. `RenderSystem` in `getSystem{RenderSystem}(...)`. They are
+	// matched positionally against the callee's declared generic parameters.
+	genericArguments []string
+}
+
+func (w Word) GenericArguments() []string {
+	return w.genericArguments
 }
 
 func NewWord(text string, positionRange symbols.Range) Word {
@@ -64,9 +73,11 @@ func (w Word) FullTextRange() symbols.Range {
 }
 
 func (w Word) GetFullAccessPath() []Word {
+	last := NewWord(w.text, w.textRange)
+	last.genericArguments = w.genericArguments
 	tokens := append(
 		w.parentAccessPath,
-		NewWord(w.text, w.textRange),
+		last,
 	)
 
 	return tokens
@@ -154,6 +165,12 @@ func (wb *WordBuilder) WithResolvedModulePath(modulePath string) *WordBuilder {
 
 func (wb *WordBuilder) WithAccessPath(accessPath []Word) *WordBuilder {
 	wb.word.parentAccessPath = accessPath
+
+	return wb
+}
+
+func (wb *WordBuilder) WithGenericArguments(genericArguments []string) *WordBuilder {
+	wb.word.genericArguments = genericArguments
 
 	return wb
 }

@@ -113,7 +113,9 @@ func stdCoreAliasModuleNames(moduleName string) []string {
 // module. Module declarations need the same treatment before they become
 // completion items. Private modules remain visible inside their own module
 // family so parent modules can discover private child modules and child modules
-// can still address private ancestors.
+// can still address private ancestors. They also remain visible through an
+// explicit import; that import makes the module name addressable, while
+// declaration-level visibility still decides which children can be completed.
 func moduleVisibleFromCompletionScope(module *symbols.Module, currentModule *symbols.Module) bool {
 	if !module.IsPrivate() {
 		return true
@@ -121,11 +123,35 @@ func moduleVisibleFromCompletionScope(module *symbols.Module, currentModule *sym
 	if currentModule == nil {
 		return false
 	}
+	if moduleExplicitlyImportedBy(currentModule, module) {
+		return true
+	}
 
 	modulePath := module.GetModule()
 	currentModulePath := currentModule.GetModule()
 
 	return modulePath.IsSubModuleOf(currentModulePath) || currentModulePath.IsSubModuleOf(modulePath)
+}
+
+// moduleInCurrentFamily reports whether module is the current module, a parent
+// module, or a submodule of it.
+//
+// C3 modules in the same parent/child family implicitly import each other, so a
+// parent module can name a submodule's public functions and values without an
+// explicit import or module path. Bare-scope completion uses this to keep those
+// same-family symbols visible while still hiding values from unrelated imported
+// modules.
+func moduleInCurrentFamily(module *symbols.Module, currentModule *symbols.Module) bool {
+	if module == nil || currentModule == nil {
+		return false
+	}
+
+	modulePath := module.GetModule()
+	currentModulePath := currentModule.GetModule()
+
+	return modulePath.GetName() == currentModulePath.GetName() ||
+		modulePath.IsSubModuleOf(currentModulePath) ||
+		currentModulePath.IsSubModuleOf(modulePath)
 }
 
 // findModulesInCompletionScope returns the modules that are visible for a
@@ -269,7 +295,11 @@ func (s *Search) findSymbolsInScope(params FindSymbolsParams, state *p.ProjectSt
 		module := scopedModule.module
 		isForeignModule := scopedModule.isForeignModule
 		isCurrentDocumentModule := module.GetDocumentURI() == params.docId
-		hideForeignValuesInBareScope := params.scopedToModulePath.IsNone() && isForeignModule && !params.includeReceiverMethods
+		// A parent/child submodule of the current module is implicitly imported in
+		// C3, so its public functions and values are reachable unqualified. Only
+		// modules outside the current module family (reached via an explicit import
+		// of an unrelated module) hide their values behind a module path.
+		hideForeignValuesInBareScope := params.scopedToModulePath.IsNone() && isForeignModule && !params.includeReceiverMethods && !moduleInCurrentFamily(module, scopedModule.currentModule)
 
 		// Only include Module itself, when text is not already prepended with same module name
 		isAlreadyPrepended := params.scopedToModulePath.IsNone() ||

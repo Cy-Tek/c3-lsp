@@ -97,6 +97,22 @@ func (p *Parser) nodeToFunction(node *sitter.Node, currentModule *idx.Module, do
 		)
 	}
 
+	// Parse generic type parameters, e.g. the `<SystemType>` in
+	// `fn SystemType*? getSystem(Registry* self)<SystemType>`. They are matched
+	// positionally against the `{...}` arguments supplied at each call site.
+	if genericParamList := childByType(node, "generic_param_list"); genericParamList != nil {
+		var genericParameters []string
+		for i := 0; i < int(genericParamList.ChildCount()); i++ {
+			child := genericParamList.Child(i)
+			if child.Type() == "type_ident" {
+				genericParameters = append(genericParameters, child.Content(sourceCode))
+			}
+		}
+		if len(genericParameters) > 0 {
+			symbol.SetGenericParameters(genericParameters)
+		}
+	}
+
 	// Parse attributes (e.g. @private, @inline, etc.)
 	for i := 0; i < int(node.ChildCount()); i++ {
 		child := node.Child(i)
@@ -188,10 +204,6 @@ func (p *Parser) nodeToArgument(argNode *sitter.Node, methodIdentifier string, c
 		case "ident":
 			identifier = n.Content(sourceCode)
 			idRange = idx.NewRangeFromTreeSitterPositions(n.StartPoint(), n.EndPoint())
-			// When detecting a self, the type is the Struct type, plus '*' for '&self'
-			if identifier == "self" && methodIdentifier != "" {
-				argType = idx.NewTypeFromString(methodIdentifier+ref, currentModule.GetModuleString())
-			}
 
 		// $arg (macro)
 		case "ct_ident":
@@ -210,6 +222,17 @@ func (p *Parser) nodeToArgument(argNode *sitter.Node, methodIdentifier string, c
 				paramDefault = option.Some(assigned.Content(sourceCode))
 			}
 		}
+	}
+
+	// A method's first parameter is its receiver. In the shorthand forms `self`,
+	// `&self`, `g`, `&g` (no explicit type), the receiver type is the method's
+	// type, with '*' added for the `&` reference form. C3 does not require the
+	// receiver to be named `self`, so any plain identifier in that position is a
+	// receiver; explicit-typed receivers keep the type read from their type node.
+	isReceiverSlot := methodIdentifier != "" && parameterIndex == 0
+	isPlainName := identifier != "" && !strings.HasPrefix(identifier, "$") && !strings.HasPrefix(identifier, "#")
+	if isReceiverSlot && isPlainName && !foundType && !varArg {
+		argType = idx.NewTypeFromString(methodIdentifier+ref, currentModule.GetModuleString())
 	}
 
 	// if identifier is empty (unnamed argument), then use generic $arg{parameterIndex} name
